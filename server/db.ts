@@ -1,25 +1,44 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { createClient, type Client, type InValue } from '@libsql/client';
 import { PERMISSION_CATALOG } from './rbac';
 import { buildSamplePlanPdfBuffer } from './cloudStorage';
+
+export type DbClient = Client;
 
 export function createId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
 }
 
-export function initDatabase(dbFilePath?: string): DatabaseSync {
-  const targetPath = dbFilePath ?? path.resolve(process.cwd(), 'data', 'gfn-energies.sqlite');
-  if (targetPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+export async function initDatabase(dbFilePath?: string): Promise<Client> {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+  let url: string;
+  if (tursoUrl) {
+    url = tursoUrl;
+  } else {
+    const targetPath = dbFilePath ?? path.resolve(process.cwd(), 'data', 'gfn-energies.sqlite');
+    if (targetPath === ':memory:') {
+      url = ':memory:';
+    } else {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      url = `file:${targetPath}`;
+    }
   }
 
-  const db = new DatabaseSync(targetPath);
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA journal_mode = WAL;');
+  const db = createClient({
+    url,
+    authToken: tursoUrl ? tursoAuthToken : undefined,
+  });
 
-  db.exec(`
+  await db.execute('PRAGMA foreign_keys = ON;');
+  if (!tursoUrl && url !== ':memory:') {
+    await db.execute('PRAGMA journal_mode = WAL;');
+  }
+
+  await db.executeMultiple(`
     CREATE TABLE IF NOT EXISTS user_profiles (
       id TEXT PRIMARY KEY,
       full_name TEXT NOT NULL,
@@ -328,51 +347,63 @@ export function initDatabase(dbFilePath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_plan_pdf_project ON plan_pdf_files(project_id, plan_category, created_at DESC);
   `);
 
-  seedInitialCatalogAndSites(db);
+  await seedInitialCatalogAndSites(db);
   return db;
 }
 
-function seedInitialCatalogAndSites(db: DatabaseSync): void {
+async function queryOne<T = Record<string, unknown>>(
+  db: Client,
+  sql: string,
+  args: InValue[] = [],
+): Promise<T | undefined> {
+  const res = await db.execute({ sql, args });
+  return res.rows[0] as unknown as T | undefined;
+}
+
+async function seedInitialCatalogAndSites(db: Client): Promise<void> {
   const now = new Date().toISOString();
 
   // Bootstrap state row
-  const bootstrapRow = db.prepare('SELECT id FROM admin_bootstrap WHERE id = ?').get('singleton');
+  const bootstrapRow = await queryOne(db, 'SELECT id FROM admin_bootstrap WHERE id = ?', ['singleton']);
   if (!bootstrapRow) {
-    db.prepare(
-      'INSERT INTO admin_bootstrap (id, is_completed, super_admin_id, bootstrapped_at, operator_note) VALUES (?, 0, NULL, NULL, NULL)',
-    ).run('singleton');
+    await db.execute({
+      sql: 'INSERT INTO admin_bootstrap (id, is_completed, super_admin_id, bootstrapped_at, operator_note) VALUES (?, 0, NULL, NULL, NULL)',
+      args: ['singleton'],
+    });
   }
 
   // Default security settings
-  const secRow = db.prepare('SELECT id FROM security_settings WHERE id = ?').get('default');
+  const secRow = await queryOne(db, 'SELECT id FROM security_settings WHERE id = ?', ['default']);
   if (!secRow) {
-    db.prepare(
-      `INSERT INTO security_settings (id, require_mfa_admins, require_mfa_all, min_password_length, session_timeout_minutes, max_failed_logins, offline_sync_retention_days, updated_by, updated_at)
-       VALUES ('default', 0, 0, 8, 480, 5, 30, 'Système', ?)`,
-    ).run(now);
+    await db.execute({
+      sql: `INSERT INTO security_settings (id, require_mfa_admins, require_mfa_all, min_password_length, session_timeout_minutes, max_failed_logins, offline_sync_retention_days, updated_by, updated_at)
+            VALUES ('default', 0, 0, 8, 480, 5, 30, 'Système', ?)`,
+      args: [now],
+    });
   }
 
   // Upsert permission catalog
-  const insertPerm = db.prepare(
-    `INSERT OR IGNORE INTO permissions (id, code, module, action, resource, scope, requires_approval, label_fr)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  await db.batch(
+    PERMISSION_CATALOG.map((p) => ({
+      sql: `INSERT OR IGNORE INTO permissions (id, code, module, action, resource, scope, requires_approval, label_fr)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        `perm_${p.code.replace(/\./g, '_')}`,
+        p.code,
+        p.module,
+        p.action,
+        p.resource,
+        p.scope,
+        p.requires_approval ? 1 : 0,
+        p.label_fr,
+      ],
+    })),
+    'write',
   );
-  for (const p of PERMISSION_CATALOG) {
-    insertPerm.run(
-      `perm_${p.code.replace(/\./g, '_')}`,
-      p.code,
-      p.module,
-      p.action,
-      p.resource,
-      p.scope,
-      p.requires_approval ? 1 : 0,
-      p.label_fr,
-    );
-  }
 
   // Seed predefined roles
-  const existingRoles = db.prepare('SELECT COUNT(*) as cnt FROM roles').get() as { cnt: number };
-  if (existingRoles.cnt === 0) {
+  const existingRoles = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM roles');
+  if (Number(existingRoles?.cnt ?? 0) === 0) {
     const rolesSeed = [
       {
         id: 'role_super_admin',
@@ -496,31 +527,28 @@ function seedInitialCatalogAndSites(db: DatabaseSync): void {
       },
     ];
 
-    const insertRole = db.prepare(
-      'INSERT INTO roles (id, code, name, description, is_system, is_assignable, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    );
-    const insertRolePerm = db.prepare(
-      'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
-    );
-
+    const statements: Array<{ sql: string; args: InValue[] }> = [];
     for (const r of rolesSeed) {
-      insertRole.run(r.id, r.code, r.name, r.description, r.is_system, r.is_assignable, now);
+      statements.push({
+        sql: 'INSERT INTO roles (id, code, name, description, is_system, is_assignable, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        args: [r.id, r.code, r.name, r.description, r.is_system, r.is_assignable, now],
+      });
       for (const permCode of r.perms) {
-        insertRolePerm.run(r.id, `perm_${permCode.replace(/\./g, '_')}`);
+        statements.push({
+          sql: 'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
+          args: [r.id, `perm_${permCode.replace(/\./g, '_')}`],
+        });
       }
     }
+    await db.batch(statements, 'write');
   }
 
   // Idempotent migration: ensure system roles receive documents.* permissions on existing DBs
-  const hasDocPermsLinked = db
-    .prepare(
-      "SELECT COUNT(*) as cnt FROM role_permissions WHERE role_id != 'role_super_admin' AND permission_id LIKE 'perm_documents_%'",
-    )
-    .get() as { cnt: number };
-  if (hasDocPermsLinked.cnt === 0) {
-    const insertRolePerm = db.prepare(
-      'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
-    );
+  const hasDocPermsLinked = await queryOne<{ cnt: number }>(
+    db,
+    "SELECT COUNT(*) as cnt FROM role_permissions WHERE role_id != 'role_super_admin' AND permission_id LIKE 'perm_documents_%'",
+  );
+  if (Number(hasDocPermsLinked?.cnt ?? 0) === 0) {
     const grants: Array<[string, string[]]> = [
       ['role_super_admin', ['perm_documents_read_all', 'perm_documents_read_assigned', 'perm_documents_create_assigned', 'perm_documents_approve']],
       ['role_directeur_general', ['perm_documents_read_all', 'perm_documents_approve']],
@@ -529,304 +557,333 @@ function seedInitialCatalogAndSites(db: DatabaseSync): void {
       ['role_technicien', ['perm_documents_read_assigned', 'perm_documents_create_assigned']],
     ];
     for (const [roleId, permIds] of grants) {
-      const roleExists = db.prepare('SELECT id FROM roles WHERE id = ?').get(roleId);
+      const roleExists = await queryOne(db, 'SELECT id FROM roles WHERE id = ?', [roleId]);
       if (roleExists) {
-        for (const pid of permIds) {
-          insertRolePerm.run(roleId, pid);
-        }
+        await db.batch(
+          permIds.map((pid) => ({
+            sql: 'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
+            args: [roleId, pid],
+          })),
+          'write',
+        );
       }
     }
   }
 
-  // Idempotent migration: Chef de chantier can upload/publish plans (unifilaire/multifilaire/implantation)
-  const chefExists = db.prepare("SELECT id FROM roles WHERE id = 'role_chef_chantier'").get();
+  // Idempotent migration: Chef de chantier can upload/publish plans
+  const chefExists = await queryOne(db, "SELECT id FROM roles WHERE id = 'role_chef_chantier'");
   if (chefExists) {
-    db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)').run(
-      'role_chef_chantier',
-      'perm_plans_create_assigned',
-    );
+    await db.execute({
+      sql: 'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
+      args: ['role_chef_chantier', 'perm_plans_create_assigned'],
+    });
   }
 
   // Seed 4 realistic GFN ENERGIES SARL projects
-  const existingProjects = db.prepare('SELECT COUNT(*) as cnt FROM projects').get() as { cnt: number };
-  if (existingProjects.cnt === 0) {
-    const insertProj = db.prepare(
-      `INSERT INTO projects (id, code, name, client_name, location, image_url, budget_xaf, spent_xaf, progress_pct, status, start_date, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    insertProj.run(
-      'proj_douala',
-      'GFN-DLA-01',
-      'Centrale Solaire Douala Bonabéri',
-      'Industries Brasseries du Littoral',
-      'Douala — Zone Industrielle Bonabéri',
-      '/src/assets/images/site_douala_substation_1796027640783.jpg',
-      185000000,
-      124500000,
-      68,
-      'active',
-      '2026-08-15',
-      now,
-    );
-    insertProj.run(
-      'proj_garoua',
-      'GFN-GAR-02',
-      'Micro-réseau Solaire Garoua Nord',
-      'Commune Urbaine de Garoua',
-      'Garoua — Secteur Djamboutou',
-      '/src/assets/images/site_garoua_microgrid_1796027640826.jpg',
-      240000000,
-      108000000,
-      45,
-      'active',
-      '2026-09-10',
-      now,
-    );
-    insertProj.run(
-      'proj_kribi',
-      'GFN-KBI-03',
-      'Poste Hybride Port Autonome Kribi',
-      'Terminal Logistique de Kribi',
-      'Kribi — Mboro Zone Portuaire',
-      '/src/assets/images/site_kribi_port_1796027640795.jpg',
-      310000000,
-      268000000,
-      86,
-      'active',
-      '2026-06-02',
-      now,
-    );
-    insertProj.run(
-      'proj_yaounde',
-      'GFN-YDE-04',
-      'Back-up Photovoltaïque Yaoundé Mvan',
-      'Clinique Centrale du Centre',
-      'Yaoundé — Quartier Mvan',
-      '',
-      78000000,
-      21500000,
-      28,
-      'active',
-      '2026-10-20',
-      now,
+  const existingProjects = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM projects');
+  if (Number(existingProjects?.cnt ?? 0) === 0) {
+    const projSql = `INSERT INTO projects (id, code, name, client_name, location, image_url, budget_xaf, spent_xaf, progress_pct, status, start_date, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await db.batch(
+      [
+        {
+          sql: projSql,
+          args: [
+            'proj_douala',
+            'GFN-DLA-01',
+            'Centrale Solaire Douala Bonabéri',
+            'Industries Brasseries du Littoral',
+            'Douala — Zone Industrielle Bonabéri',
+            '/src/assets/images/site_douala_substation_1796027640783.jpg',
+            185000000,
+            124500000,
+            68,
+            'active',
+            '2026-08-15',
+            now,
+          ],
+        },
+        {
+          sql: projSql,
+          args: [
+            'proj_garoua',
+            'GFN-GAR-02',
+            'Micro-réseau Solaire Garoua Nord',
+            'Commune Urbaine de Garoua',
+            'Garoua — Secteur Djamboutou',
+            '/src/assets/images/site_garoua_microgrid_1796027640826.jpg',
+            240000000,
+            108000000,
+            45,
+            'active',
+            '2026-09-10',
+            now,
+          ],
+        },
+        {
+          sql: projSql,
+          args: [
+            'proj_kribi',
+            'GFN-KBI-03',
+            'Poste Hybride Port Autonome Kribi',
+            'Terminal Logistique de Kribi',
+            'Kribi — Mboro Zone Portuaire',
+            '/src/assets/images/site_kribi_port_1796027640795.jpg',
+            310000000,
+            268000000,
+            86,
+            'active',
+            '2026-06-02',
+            now,
+          ],
+        },
+        {
+          sql: projSql,
+          args: [
+            'proj_yaounde',
+            'GFN-YDE-04',
+            'Back-up Photovoltaïque Yaoundé Mvan',
+            'Clinique Centrale du Centre',
+            'Yaoundé — Quartier Mvan',
+            '',
+            78000000,
+            21500000,
+            28,
+            'active',
+            '2026-10-20',
+            now,
+          ],
+        },
+      ],
+      'write',
     );
   }
 
   // Seed inventory items
-  const existingInv = db.prepare('SELECT COUNT(*) as cnt FROM inventory_items').get() as { cnt: number };
-  if (existingInv.cnt === 0) {
-    const insertInv = db.prepare(
-      `INSERT INTO inventory_items (id, sku, name, category, unit, quantity, min_threshold, unit_cost_xaf, project_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  const existingInv = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM inventory_items');
+  if (Number(existingInv?.cnt ?? 0) === 0) {
+    const invSql = `INSERT INTO inventory_items (id, sku, name, category, unit, quantity, min_threshold, unit_cost_xaf, project_id, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await db.batch(
+      [
+        { sql: invSql, args: ['inv_pv550', 'PV-MONO-550W', 'Panneaux Solaires Monocristallins 550Wc', 'Modules PV', 'Unité', 142, 40, 92000, 'proj_douala', now] },
+        { sql: invSql, args: ['inv_inv50', 'OND-HYB-50K', 'Onduleur Triphasé Hybride 50 kVA', 'Conversion', 'Unité', 6, 2, 3450000, 'proj_kribi', now] },
+        { sql: invSql, args: ['inv_bat200', 'BAT-LFP-15K', 'Rack Batterie Lithium LiFePO4 15.3 kWh', 'Stockage', 'Module', 18, 6, 2850000, 'proj_garoua', now] },
+        { sql: invSql, args: ['inv_cab6', 'CAB-SOL-6MM', 'Câble Solaire Unipolaire 6mm² Rouge/Noir', 'Câblage', 'Rouleau 100m', 14, 15, 68000, null, now] },
+        { sql: invSql, args: ['inv_disj', 'PROT-DC-1000', 'Coffret Protection Parafoudre DC 1000V', 'Protection', 'Coffret', 22, 8, 145000, 'proj_douala', now] },
+      ],
+      'write',
     );
-    insertInv.run('inv_pv550', 'PV-MONO-550W', 'Panneaux Solaires Monocristallins 550Wc', 'Modules PV', 'Unité', 142, 40, 92000, 'proj_douala', now);
-    insertInv.run('inv_inv50', 'OND-HYB-50K', 'Onduleur Triphasé Hybride 50 kVA', 'Conversion', 'Unité', 6, 2, 3450000, 'proj_kribi', now);
-    insertInv.run('inv_bat200', 'BAT-LFP-15K', 'Rack Batterie Lithium LiFePO4 15.3 kWh', 'Stockage', 'Module', 18, 6, 2850000, 'proj_garoua', now);
-    insertInv.run('inv_cab6', 'CAB-SOL-6MM', 'Câble Solaire Unipolaire 6mm² Rouge/Noir', 'Câblage', 'Rouleau 100m', 14, 15, 68000, null, now);
-    insertInv.run('inv_disj', 'PROT-DC-1000', 'Coffret Protection Parafoudre DC 1000V', 'Protection', 'Coffret', 22, 8, 145000, 'proj_douala', now);
   }
 
-  // Ensure starter site_documents & plan PDFs exist on existing bootstrapped databases too
-  seedInitialSiteDocumentsIfNeeded(db);
-  seedInitialPlanPdfsIfNeeded(db);
+  await seedInitialSiteDocumentsIfNeeded(db);
+  await seedInitialPlanPdfsIfNeeded(db);
 }
 
-function seedInitialSiteDocumentsIfNeeded(db: DatabaseSync): void {
-  const existingDocs = db.prepare('SELECT COUNT(*) as cnt FROM site_documents').get() as { cnt: number };
-  if (existingDocs.cnt > 0) return;
+async function seedInitialSiteDocumentsIfNeeded(db: Client): Promise<void> {
+  const existingDocs = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM site_documents');
+  if (Number(existingDocs?.cnt ?? 0) > 0) return;
 
-  const techRow = db.prepare("SELECT id, full_name FROM user_profiles WHERE id = 'usr_tech'").get() as
-    | { id: string; full_name: string }
-    | undefined;
-  const ingRow = db.prepare("SELECT id, full_name FROM user_profiles WHERE id = 'usr_ing'").get() as
-    | { id: string; full_name: string }
-    | undefined;
-  const chefRow = db.prepare("SELECT id, full_name FROM user_profiles WHERE id = 'usr_chef'").get() as
-    | { id: string; full_name: string }
-    | undefined;
-  const dgRow = db.prepare("SELECT id, full_name FROM user_profiles WHERE id = 'usr_dg'").get() as
-    | { id: string; full_name: string }
-    | undefined;
+  const techRow = await queryOne<{ id: string; full_name: string }>(db, "SELECT id, full_name FROM user_profiles WHERE id = 'usr_tech'");
+  const ingRow = await queryOne<{ id: string; full_name: string }>(db, "SELECT id, full_name FROM user_profiles WHERE id = 'usr_ing'");
+  const chefRow = await queryOne<{ id: string; full_name: string }>(db, "SELECT id, full_name FROM user_profiles WHERE id = 'usr_chef'");
+  const dgRow = await queryOne<{ id: string; full_name: string }>(db, "SELECT id, full_name FROM user_profiles WHERE id = 'usr_dg'");
 
   if (!ingRow) return;
 
   const now = new Date().toISOString();
-  const insertDoc = db.prepare(
-    `INSERT INTO site_documents (
-      id, project_id, doc_type, reference_code, title, domain, version, payload_json,
-      status, author_id, author_name, author_role_name, validator_id, validator_name,
-      validator_comment, validated_at, client_approval_name, client_approved_at,
-      synced_from_offline, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-  );
+  const docSql = `INSERT INTO site_documents (
+    id, project_id, doc_type, reference_code, title, domain, version, payload_json,
+    status, author_id, author_name, author_role_name, validator_id, validator_name,
+    validator_comment, validated_at, client_approval_name, client_approved_at,
+    synced_from_offline, created_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`;
 
-  insertDoc.run(
-    'doc_uni_dla',
-    'proj_douala',
-    'plan_unifilaire',
-    'GFN-UNI-DLA01-001',
-    'Plan Unifilaire & Implantation — Centrale Douala Bonabéri',
-    'Domestique / Solaire',
-    'v2.1',
-    JSON.stringify({
-      system_type: 'Autoconsommation Hybride',
-      installed_power_kwp: 450,
-      strings_config: '28 strings x 29 modules 550Wc (Voc 742V)',
-      inverter_model: '4x Onduleur Triphasé Hybride 100 kVA',
-      protection_ac_dc: 'Parafoudre DC Type 2 1000V + Cellule HTA + DDR 30mA',
-      earthing_scheme: 'TT',
-      eneo_client_ref: 'ENEO-DLA-BON-882',
-      implantation_notes: 'Obligatoire affiché au local TGBT chantier Bonabéri.',
-    }),
-    'validated',
-    ingRow.id,
-    ingRow.full_name,
-    'Ingénieur Énergie',
-    dgRow?.id ?? ingRow.id,
-    dgRow?.full_name ?? ingRow.full_name,
-    'Schéma approuvé avec visa ENEO.',
-    now,
-    'Direction Technique Brasseries / ENEO',
-    now,
-    now,
-    now,
-  );
-
-  insertDoc.run(
-    'doc_bil_yde',
-    'proj_yaounde',
-    'bilan_solaire',
-    'GFN-BIL-YDE04-001',
-    'Bilan Solaire & Dimensionnement — Back-up Clinique Yaoundé Mvan',
-    'Solaire PV',
-    'v1.0',
-    JSON.stringify({
-      daily_consumption_kwh: 165,
-      peak_sun_hours: 4.6,
-      autonomy_days: 1.5,
-      battery_voltage_v: 400,
-      recommended_pv_kwp: 46,
-      recommended_storage_kwh: 291.2,
-      estimated_capex_xaf: 78000000,
-      sizing_notes: 'Couverture blocs opératoires et chaîne du froid 24h/24.',
-    }),
-    'submitted',
-    ingRow.id,
-    ingRow.full_name,
-    'Ingénieur Énergie',
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    now,
-    now,
-  );
+  const statements: Array<{ sql: string; args: InValue[] }> = [
+    {
+      sql: docSql,
+      args: [
+        'doc_uni_dla',
+        'proj_douala',
+        'plan_unifilaire',
+        'GFN-UNI-DLA01-001',
+        'Plan Unifilaire & Implantation — Centrale Douala Bonabéri',
+        'Domestique / Solaire',
+        'v2.1',
+        JSON.stringify({
+          system_type: 'Autoconsommation Hybride',
+          installed_power_kwp: 450,
+          strings_config: '28 strings x 29 modules 550Wc (Voc 742V)',
+          inverter_model: '4x Onduleur Triphasé Hybride 100 kVA',
+          protection_ac_dc: 'Parafoudre DC Type 2 1000V + Cellule HTA + DDR 30mA',
+          earthing_scheme: 'TT',
+          eneo_client_ref: 'ENEO-DLA-BON-882',
+          implantation_notes: 'Obligatoire affiché au local TGBT chantier Bonabéri.',
+        }),
+        'validated',
+        ingRow.id,
+        ingRow.full_name,
+        'Ingénieur Énergie',
+        dgRow?.id ?? ingRow.id,
+        dgRow?.full_name ?? ingRow.full_name,
+        'Schéma approuvé avec visa ENEO.',
+        now,
+        'Direction Technique Brasseries / ENEO',
+        now,
+        now,
+        now,
+      ],
+    },
+    {
+      sql: docSql,
+      args: [
+        'doc_bil_yde',
+        'proj_yaounde',
+        'bilan_solaire',
+        'GFN-BIL-YDE04-001',
+        'Bilan Solaire & Dimensionnement — Back-up Clinique Yaoundé Mvan',
+        'Solaire PV',
+        'v1.0',
+        JSON.stringify({
+          daily_consumption_kwh: 165,
+          peak_sun_hours: 4.6,
+          autonomy_days: 1.5,
+          battery_voltage_v: 400,
+          recommended_pv_kwp: 46,
+          recommended_storage_kwh: 291.2,
+          estimated_capex_xaf: 78000000,
+          sizing_notes: 'Couverture blocs opératoires et chaîne du froid 24h/24.',
+        }),
+        'submitted',
+        ingRow.id,
+        ingRow.full_name,
+        'Ingénieur Énergie',
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        now,
+        now,
+      ],
+    },
+  ];
 
   if (techRow) {
-    insertDoc.run(
-      'doc_chk_dla',
-      'proj_douala',
-      'checklist_dc_terre',
-      'GFN-CHK-DLA01-001',
-      'Check-List DC & Prise de Terre — Zone Toiture Bâtiment B',
-      'Domestique / Solaire',
-      'v1.0',
-      JSON.stringify({
-        earth_resistance_ohm: 2.8,
-        voc_measured_v: 735,
-        insulation_mohm: 145,
-        dc_polarity_ok: true,
-        mc4_crimping_ok: true,
-        surge_arrester_ok: true,
-        cable_labeling_ok: true,
-        ppe_epi_ok: true,
-        field_observations: 'Sertissage MC4 et mesure prise de terre < 3 Ohms validés avant couplage.',
-      }),
-      'submitted',
-      techRow.id,
-      techRow.full_name,
-      'Technicien Terrain',
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      now,
-      now,
-    );
+    statements.push({
+      sql: docSql,
+      args: [
+        'doc_chk_dla',
+        'proj_douala',
+        'checklist_dc_terre',
+        'GFN-CHK-DLA01-001',
+        'Check-List DC & Prise de Terre — Zone Toiture Bâtiment B',
+        'Domestique / Solaire',
+        'v1.0',
+        JSON.stringify({
+          earth_resistance_ohm: 2.8,
+          voc_measured_v: 735,
+          insulation_mohm: 145,
+          dc_polarity_ok: true,
+          mc4_crimping_ok: true,
+          surge_arrester_ok: true,
+          cable_labeling_ok: true,
+          ppe_epi_ok: true,
+          field_observations: 'Sertissage MC4 et mesure prise de terre < 3 Ohms validés avant couplage.',
+        }),
+        'submitted',
+        techRow.id,
+        techRow.full_name,
+        'Technicien Terrain',
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        now,
+        now,
+      ],
+    });
   }
 
   if (chefRow) {
-    insertDoc.run(
-      'doc_pvr_kbi',
-      'proj_kribi',
-      'pv_reception',
-      'GFN-PVR-KBI03-001',
-      'PV de Réception & Essais — Poste Hybride Port Kribi',
-      'Domestique / Solaire',
-      'v1.0',
-      JSON.stringify({
-        reception_type: 'Réception Provisoire',
-        load_test_kw: 280,
-        switchover_test_ms: 14,
-        grid_sync_ok: true,
-        client_representative: 'Ing. Etoa — Terminal Logistique Kribi',
-        client_signed: true,
-        reserves: 'Sans réserve majeure — clôture administrative soumise au Gérant.',
-      }),
-      'submitted',
-      chefRow.id,
-      chefRow.full_name,
-      'Chef de chantier',
-      null,
-      null,
-      null,
-      null,
-      'Terminal Logistique de Kribi',
-      now,
-      now,
-      now,
-    );
+    statements.push({
+      sql: docSql,
+      args: [
+        'doc_pvr_kbi',
+        'proj_kribi',
+        'pv_reception',
+        'GFN-PVR-KBI03-001',
+        'PV de Réception & Essais — Poste Hybride Port Kribi',
+        'Domestique / Solaire',
+        'v1.0',
+        JSON.stringify({
+          reception_type: 'Réception Provisoire',
+          load_test_kw: 280,
+          switchover_test_ms: 14,
+          grid_sync_ok: true,
+          client_representative: 'Ing. Etoa — Terminal Logistique Kribi',
+          client_signed: true,
+          reserves: 'Sans réserve majeure — clôture administrative soumise au Gérant.',
+        }),
+        'submitted',
+        chefRow.id,
+        chefRow.full_name,
+        'Chef de chantier',
+        null,
+        null,
+        null,
+        null,
+        'Terminal Logistique de Kribi',
+        now,
+        now,
+        now,
+      ],
+    });
   }
 
-  insertDoc.run(
-    'doc_doe_kbi',
-    'proj_kribi',
-    'doe',
-    'GFN-DOE-KBI03-001',
-    "DOE (Dossier d'Ouvrage Exécuté) — Poste Hybride Kribi",
-    'Tous Projets',
-    'v1.0',
-    JSON.stringify({
-      included_plan_ref: 'GFN-SCH-KBI-02',
-      serial_numbers_summary: 'Onduleurs SMA #KBI-01..04 · Batteries LFP #B201..B216',
-      warranty_months: 24,
-      sav_maintenance_plan: 'Inspection trimestrielle + nettoyage filtres & contrôle serrage DC/AC.',
-      as_built_deviations: 'Passage chemin de câble Nord décalé de 1.2m selon plan récolement.',
-    }),
-    'draft',
-    ingRow.id,
-    ingRow.full_name,
-    'Ingénieur Énergie',
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    now,
-    now,
-  );
+  statements.push({
+    sql: docSql,
+    args: [
+      'doc_doe_kbi',
+      'proj_kribi',
+      'doe',
+      'GFN-DOE-KBI03-001',
+      "DOE (Dossier d'Ouvrage Exécuté) — Poste Hybride Kribi",
+      'Tous Projets',
+      'v1.0',
+      JSON.stringify({
+        included_plan_ref: 'GFN-SCH-KBI-02',
+        serial_numbers_summary: 'Onduleurs SMA #KBI-01..04 · Batteries LFP #B201..B216',
+        warranty_months: 24,
+        sav_maintenance_plan: 'Inspection trimestrielle + nettoyage filtres & contrôle serrage DC/AC.',
+        as_built_deviations: 'Passage chemin de câble Nord décalé de 1.2m selon plan récolement.',
+      }),
+      'draft',
+      ingRow.id,
+      ingRow.full_name,
+      'Ingénieur Énergie',
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      now,
+      now,
+    ],
+  });
+
+  await db.batch(statements, 'write');
 }
 
-export function seedDemoTeamAndOperations(
-  db: DatabaseSync,
+export async function seedDemoTeamAndOperations(
+  db: Client,
   superAdminId: string,
   teamPasswordHash: string,
-): void {
+): Promise<void> {
   const now = new Date().toISOString();
 
   const teamMembers = [
@@ -883,190 +940,160 @@ export function seedDemoTeamAndOperations(
     },
   ];
 
-  const insertUser = db.prepare(
-    `INSERT OR IGNORE INTO user_profiles (id, full_name, email, phone, department, password_hash, status, mfa_enabled, must_change_password, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', 0, 0, ?, ?)`,
-  );
-  const insertUserRole = db.prepare(
-    `INSERT OR IGNORE INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)`,
-  );
-  const insertUserProj = db.prepare(
-    `INSERT OR IGNORE INTO user_projects (user_id, project_id, site_role, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?)`,
-  );
-  const insertStatusHist = db.prepare(
-    `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at) VALUES (?, ?, NULL, 'active', 'Création initiale équipe métier', ?, ?)`,
-  );
-
+  const teamStatements: Array<{ sql: string; args: InValue[] }> = [];
   for (const m of teamMembers) {
-    insertUser.run(m.id, m.full_name, m.email, m.phone, m.department, teamPasswordHash, now, now);
-    insertUserRole.run(m.id, m.role_id, superAdminId, now);
-    insertStatusHist.run(createId('st'), m.id, superAdminId, now);
+    teamStatements.push({
+      sql: `INSERT OR IGNORE INTO user_profiles (id, full_name, email, phone, department, password_hash, status, mfa_enabled, must_change_password, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'active', 0, 0, ?, ?)`,
+      args: [m.id, m.full_name, m.email, m.phone, m.department, teamPasswordHash, now, now],
+    });
+    teamStatements.push({
+      sql: `INSERT OR IGNORE INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)`,
+      args: [m.id, m.role_id, superAdminId, now],
+    });
+    teamStatements.push({
+      sql: `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at) VALUES (?, ?, NULL, 'active', 'Création initiale équipe métier', ?, ?)`,
+      args: [createId('st'), m.id, superAdminId, now],
+    });
     for (const p of m.projects) {
-      insertUserProj.run(m.id, p.project_id, p.site_role, superAdminId, now);
+      teamStatements.push({
+        sql: `INSERT OR IGNORE INTO user_projects (user_id, project_id, site_role, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?)`,
+        args: [m.id, p.project_id, p.site_role, superAdminId, now],
+      });
     }
   }
+  await db.batch(teamStatements, 'write');
 
   // Seed historical business records
-  const existingReports = db.prepare('SELECT COUNT(*) as cnt FROM daily_reports').get() as { cnt: number };
-  if (existingReports.cnt === 0) {
-    db.prepare(
-      `INSERT INTO daily_reports (id, project_id, author_id, author_name, report_date, weather, workers_count, summary, issues, progress_delta, synced_from_offline, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      'rep_001',
-      'proj_douala',
-      'usr_tech',
-      'Jean-Paul Mbarga',
-      '2026-11-29',
-      'Ensoleillé 31°C',
-      14,
-      'Pose de 48 panneaux 550Wc sur la toiture Bâtiment B et raccordement des strings DC vers boîtier parafoudre.',
-      'Attente livraison de 30m de chemin de câble galvanisé pour l\'aile Est.',
-      4,
-      0,
-      'validated',
-      now,
-    );
-    db.prepare(
-      `INSERT INTO daily_reports (id, project_id, author_id, author_name, report_date, weather, workers_count, summary, issues, progress_delta, synced_from_offline, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      'rep_002',
-      'proj_garoua',
-      'usr_chef',
-      'Mireille Biya',
-      '2026-11-29',
-      'Sec & Chaud 36°C',
-      18,
-      'Coulage des socles béton pour les 3 conteneurs batteries LFP et pose du grillage périmétrique.',
-      'RAS — chantier conforme au planning.',
-      5,
-      1,
-      'submitted',
-      now,
-    );
-  }
-
-  const existingPlans = db.prepare('SELECT COUNT(*) as cnt FROM technical_plans').get() as { cnt: number };
-  if (existingPlans.cnt === 0) {
-    db.prepare(
-      `INSERT INTO technical_plans (id, project_id, title, reference_code, version, category, status, author_id, author_name, approved_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      'pln_001',
-      'proj_douala',
-      'Schéma Unifilaire HTA/BT & Champ PV 450 kWc',
-      'GFN-SCH-DLA-04',
-      'v2.1',
-      'Schéma Électrique',
-      'published',
-      'usr_ing',
-      'Claire Fotso',
-      'Alain Nkoulou',
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT INTO technical_plans (id, project_id, title, reference_code, version, category, status, author_id, author_name, approved_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      'pln_002',
-      'proj_kribi',
-      'Plan de Protection Terre & Parafoudres Poste 500 kVA',
-      'GFN-SCH-KBI-02',
-      'v1.4',
-      'Mise à la terre',
-      'published',
-      'usr_ing',
-      'Claire Fotso',
-      'Claire Fotso',
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT INTO technical_plans (id, project_id, title, reference_code, version, category, status, author_id, author_name, approved_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      'pln_003',
-      'proj_garoua',
-      'Implantation Strings & Conteneurs Stockage LFP',
-      'GFN-IMP-GAR-01',
-      'v1.0',
-      'Implantation Terrain',
-      'draft',
-      'usr_ing',
-      'Claire Fotso',
-      null,
-      now,
-      now,
+  const existingReports = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM daily_reports');
+  if (Number(existingReports?.cnt ?? 0) === 0) {
+    const repSql = `INSERT INTO daily_reports (id, project_id, author_id, author_name, report_date, weather, workers_count, summary, issues, progress_delta, synced_from_offline, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await db.batch(
+      [
+        {
+          sql: repSql,
+          args: [
+            'rep_001',
+            'proj_douala',
+            'usr_tech',
+            'Jean-Paul Mbarga',
+            '2026-11-29',
+            'Ensoleillé 31°C',
+            14,
+            'Pose de 48 panneaux 550Wc sur la toiture Bâtiment B et raccordement des strings DC vers boîtier parafoudre.',
+            'Attente livraison de 30m de chemin de câble galvanisé pour l\'aile Est.',
+            4,
+            0,
+            'validated',
+            now,
+          ],
+        },
+        {
+          sql: repSql,
+          args: [
+            'rep_002',
+            'proj_garoua',
+            'usr_chef',
+            'Mireille Biya',
+            '2026-11-29',
+            'Sec & Chaud 36°C',
+            18,
+            'Coulage des socles béton pour les 3 conteneurs batteries LFP et pose du grillage périmétrique.',
+            'RAS — chantier conforme au planning.',
+            5,
+            1,
+            'submitted',
+            now,
+          ],
+        },
+      ],
+      'write',
     );
   }
 
-  const existingPurchases = db.prepare('SELECT COUNT(*) as cnt FROM purchase_requests').get() as { cnt: number };
-  if (existingPurchases.cnt === 0) {
-    db.prepare(
-      `INSERT INTO purchase_requests (id, project_id, title, supplier, amount_xaf, status, requested_by, requester_name, approved_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run('pur_001', 'proj_douala', 'Lot 20 rouleaux câble solaire 6mm² + connecteurs MC4', 'Cameroon Solar Supply SARL', 1840000, 'pending', 'usr_ing', 'Claire Fotso', null, now);
-    db.prepare(
-      `INSERT INTO purchase_requests (id, project_id, title, supplier, amount_xaf, status, requested_by, requester_name, approved_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run('pur_002', 'proj_garoua', 'Disjoncteurs tétrapolaires 400A & armoires IP65', 'SOGECAM Équipements', 4650000, 'approved', 'usr_chef', 'Mireille Biya', 'Alain Nkoulou', now);
+  const existingPlans = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM technical_plans');
+  if (Number(existingPlans?.cnt ?? 0) === 0) {
+    const planSql = `INSERT INTO technical_plans (id, project_id, title, reference_code, version, category, status, author_id, author_name, approved_by, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await db.batch(
+      [
+        {
+          sql: planSql,
+          args: ['pln_001', 'proj_douala', 'Schéma Unifilaire HTA/BT & Champ PV 450 kWc', 'GFN-SCH-DLA-04', 'v2.1', 'Schéma Électrique', 'published', 'usr_ing', 'Claire Fotso', 'Alain Nkoulou', now, now],
+        },
+        {
+          sql: planSql,
+          args: ['pln_002', 'proj_kribi', 'Plan de Protection Terre & Parafoudres Poste 500 kVA', 'GFN-SCH-KBI-02', 'v1.4', 'Mise à la terre', 'published', 'usr_ing', 'Claire Fotso', 'Claire Fotso', now, now],
+        },
+        {
+          sql: planSql,
+          args: ['pln_003', 'proj_garoua', 'Implantation Strings & Conteneurs Stockage LFP', 'GFN-IMP-GAR-01', 'v1.0', 'Implantation Terrain', 'draft', 'usr_ing', 'Claire Fotso', null, now, now],
+        },
+      ],
+      'write',
+    );
   }
 
-  const existingFinance = db.prepare('SELECT COUNT(*) as cnt FROM financial_entries').get() as { cnt: number };
-  if (existingFinance.cnt === 0) {
-    db.prepare(
-      `INSERT INTO financial_entries (id, project_id, entry_type, reference, label, amount_xaf, status, created_by, creator_name, approved_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run('fin_001', 'proj_douala', 'quote', 'DEV-2026-114', 'Avenant raccordement tableau général basse tension', 14800000, 'pending', 'usr_comp', 'Serge Tchinda', null, now);
-    db.prepare(
-      `INSERT INTO financial_entries (id, project_id, entry_type, reference, label, amount_xaf, status, created_by, creator_name, approved_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run('fin_002', 'proj_kribi', 'invoice', 'FAC-2026-089', 'Situation n°3 — Mise en service onduleurs 50 kVA', 42500000, 'approved', 'usr_comp', 'Serge Tchinda', 'Alain Nkoulou', now);
-    db.prepare(
-      `INSERT INTO financial_entries (id, project_id, entry_type, reference, label, amount_xaf, status, created_by, creator_name, approved_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run('fin_003', 'proj_garoua', 'expense', 'DEP-2026-207', 'Transport convoi batteries LFP Douala → Garoua', 3250000, 'paid', 'usr_comp', 'Serge Tchinda', 'Alain Nkoulou', now);
+  const existingPurchases = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM purchase_requests');
+  if (Number(existingPurchases?.cnt ?? 0) === 0) {
+    const purSql = `INSERT INTO purchase_requests (id, project_id, title, supplier, amount_xaf, status, requested_by, requester_name, approved_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await db.batch(
+      [
+        { sql: purSql, args: ['pur_001', 'proj_douala', 'Lot 20 rouleaux câble solaire 6mm² + connecteurs MC4', 'Cameroon Solar Supply SARL', 1840000, 'pending', 'usr_ing', 'Claire Fotso', null, now] },
+        { sql: purSql, args: ['pur_002', 'proj_garoua', 'Disjoncteurs tétrapolaires 400A & armoires IP65', 'SOGECAM Équipements', 4650000, 'approved', 'usr_chef', 'Mireille Biya', 'Alain Nkoulou', now] },
+      ],
+      'write',
+    );
   }
 
-  const existingMaint = db.prepare('SELECT COUNT(*) as cnt FROM maintenance_tasks').get() as { cnt: number };
-  if (existingMaint.cnt === 0) {
-    db.prepare(
-      `INSERT INTO maintenance_tasks (id, project_id, equipment, task_type, priority, status, assigned_to_name, scheduled_date, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run('mnt_001', 'proj_douala', 'Onduleur SMA Tripower #2', 'preventive', 'medium', 'in_progress', 'Jean-Paul Mbarga', '2026-12-03', 'Nettoyage filtres poussière et contrôle serrage borniers DC.', now);
-    db.prepare(
-      `INSERT INTO maintenance_tasks (id, project_id, equipment, task_type, priority, status, assigned_to_name, scheduled_date, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run('mnt_002', 'proj_kribi', 'Transformateur élévateur 500 kVA', 'quality_check', 'high', 'open', 'Claire Fotso', '2026-12-05', 'Thermographie infrarouge et test isolement avant réception.', now);
+  const existingFinance = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM financial_entries');
+  if (Number(existingFinance?.cnt ?? 0) === 0) {
+    const finSql = `INSERT INTO financial_entries (id, project_id, entry_type, reference, label, amount_xaf, status, created_by, creator_name, approved_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await db.batch(
+      [
+        { sql: finSql, args: ['fin_001', 'proj_douala', 'quote', 'DEV-2026-114', 'Avenant raccordement tableau général basse tension', 14800000, 'pending', 'usr_comp', 'Serge Tchinda', null, now] },
+        { sql: finSql, args: ['fin_002', 'proj_kribi', 'invoice', 'FAC-2026-089', 'Situation n°3 — Mise en service onduleurs 50 kVA', 42500000, 'approved', 'usr_comp', 'Serge Tchinda', 'Alain Nkoulou', now] },
+        { sql: finSql, args: ['fin_003', 'proj_garoua', 'expense', 'DEP-2026-207', 'Transport convoi batteries LFP Douala → Garoua', 3250000, 'paid', 'usr_comp', 'Serge Tchinda', 'Alain Nkoulou', now] },
+      ],
+      'write',
+    );
   }
 
-  seedInitialSiteDocumentsIfNeeded(db);
-  seedInitialPlanPdfsIfNeeded(db);
+  const existingMaint = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM maintenance_tasks');
+  if (Number(existingMaint?.cnt ?? 0) === 0) {
+    const mntSql = `INSERT INTO maintenance_tasks (id, project_id, equipment, task_type, priority, status, assigned_to_name, scheduled_date, notes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await db.batch(
+      [
+        { sql: mntSql, args: ['mnt_001', 'proj_douala', 'Onduleur SMA Tripower #2', 'preventive', 'medium', 'in_progress', 'Jean-Paul Mbarga', '2026-12-03', 'Nettoyage filtres poussière et contrôle serrage borniers DC.', now] },
+        { sql: mntSql, args: ['mnt_002', 'proj_kribi', 'Transformateur élévateur 500 kVA', 'quality_check', 'high', 'open', 'Claire Fotso', '2026-12-05', 'Thermographie infrarouge et test isolement avant réception.', now] },
+      ],
+      'write',
+    );
+  }
+
+  await seedInitialSiteDocumentsIfNeeded(db);
+  await seedInitialPlanPdfsIfNeeded(db);
 }
 
-function seedInitialPlanPdfsIfNeeded(db: DatabaseSync): void {
-  const existing = db.prepare('SELECT COUNT(*) as cnt FROM plan_pdf_files').get() as { cnt: number };
-  if (existing.cnt > 0) return;
+async function seedInitialPlanPdfsIfNeeded(db: Client): Promise<void> {
+  const existing = await queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) as cnt FROM plan_pdf_files');
+  if (Number(existing?.cnt ?? 0) > 0) return;
 
-  const ingRow = db.prepare("SELECT id, full_name FROM user_profiles WHERE id = 'usr_ing'").get() as
-    | { id: string; full_name: string }
-    | undefined;
-  const chefRow = db.prepare("SELECT id, full_name FROM user_profiles WHERE id = 'usr_chef'").get() as
-    | { id: string; full_name: string }
-    | undefined;
+  const ingRow = await queryOne<{ id: string; full_name: string }>(db, "SELECT id, full_name FROM user_profiles WHERE id = 'usr_ing'");
+  const chefRow = await queryOne<{ id: string; full_name: string }>(db, "SELECT id, full_name FROM user_profiles WHERE id = 'usr_chef'");
 
   if (!ingRow) return;
 
   const now = new Date().toISOString();
-  const insertPdf = db.prepare(
-    `INSERT INTO plan_pdf_files (
-      id, project_id, document_id, plan_category, reference_code, title, version,
-      file_name, file_size_bytes, sha256_hex, storage_provider, storage_bucket,
-      object_key, visibility, uploaded_by, uploader_name, uploader_role_name, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local_vault', 'coffre-serveur-local', ?, 'all_staff', ?, ?, ?, ?)`,
-  );
+  const pdfSql = `INSERT INTO plan_pdf_files (
+    id, project_id, document_id, plan_category, reference_code, title, version,
+    file_name, file_size_bytes, sha256_hex, storage_provider, storage_bucket,
+    object_key, visibility, uploaded_by, uploader_name, uploader_role_name, created_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local_vault', 'coffre-serveur-local', ?, 'all_staff', ?, ?, ?, ?)`;
 
   const starters = [
     {
@@ -1119,7 +1146,7 @@ function seedInitialPlanPdfsIfNeeded(db: DatabaseSync): void {
     },
   ];
 
-  for (const s of starters) {
+  const statements: Array<{ sql: string; args: InValue[] }> = starters.map((s) => {
     const buf = buildSamplePlanPdfBuffer({
       referenceCode: s.reference_code,
       title: s.title,
@@ -1128,23 +1155,27 @@ function seedInitialPlanPdfsIfNeeded(db: DatabaseSync): void {
       authorName: s.uploaderName,
     });
     const sha = crypto.createHash('sha256').update(buf).digest('hex');
-    insertPdf.run(
-      s.id,
-      s.project_id,
-      s.document_id,
-      s.plan_category,
-      s.reference_code,
-      s.title,
-      s.version,
-      s.file_name,
-      buf.length,
-      sha,
-      s.object_key,
-      s.uploaderId,
-      s.uploaderName,
-      s.uploaderRole,
-      now,
-    );
-  }
-}
+    return {
+      sql: pdfSql,
+      args: [
+        s.id,
+        s.project_id,
+        s.document_id,
+        s.plan_category,
+        s.reference_code,
+        s.title,
+        s.version,
+        s.file_name,
+        buf.length,
+        sha,
+        s.object_key,
+        s.uploaderId,
+        s.uploaderName,
+        s.uploaderRole,
+        now,
+      ],
+    };
+  });
 
+  await db.batch(statements, 'write');
+}

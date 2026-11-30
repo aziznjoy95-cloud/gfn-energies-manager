@@ -9,7 +9,7 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
-  const db = initDatabase();
+  const db = await initDatabase();
   const app = createApp(db);
 
   if (!isProduction) {

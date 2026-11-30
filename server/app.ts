@@ -1,6 +1,6 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { createId, seedDemoTeamAndOperations } from './db';
+import type { InValue } from '@libsql/client';
+import { createId, seedDemoTeamAndOperations, type DbClient } from './db';
 import {
   generateOpaqueToken,
   generateTotpSecret,
@@ -52,6 +52,28 @@ declare global {
   }
 }
 
+async function dbGet<T = Record<string, unknown>>(
+  db: DbClient,
+  sql: string,
+  args: InValue[] = [],
+): Promise<T | undefined> {
+  const res = await db.execute({ sql, args });
+  return res.rows[0] as unknown as T | undefined;
+}
+
+async function dbAll<T = Record<string, unknown>>(
+  db: DbClient,
+  sql: string,
+  args: InValue[] = [],
+): Promise<T[]> {
+  const res = await db.execute({ sql, args });
+  return res.rows as unknown as T[];
+}
+
+async function dbRun(db: DbClient, sql: string, args: InValue[] = []) {
+  return db.execute({ sql, args });
+}
+
 function getClientIp(req: Request): string {
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.length > 0) {
@@ -60,8 +82,8 @@ function getClientIp(req: Request): string {
   return req.socket.remoteAddress || '127.0.0.1';
 }
 
-function getSecuritySettingsRow(db: DatabaseSync) {
-  return db.prepare('SELECT * FROM security_settings WHERE id = ?').get('default') as {
+async function getSecuritySettingsRow(db: DbClient) {
+  const row = await dbGet<{
     id: string;
     require_mfa_admins: number;
     require_mfa_all: number;
@@ -71,11 +93,12 @@ function getSecuritySettingsRow(db: DatabaseSync) {
     offline_sync_retention_days: number;
     updated_by: string | null;
     updated_at: string;
-  };
+  }>(db, 'SELECT * FROM security_settings WHERE id = ?', ['default']);
+  return row!;
 }
 
-function writeAuditLog(
-  db: DatabaseSync,
+async function writeAuditLog(
+  db: DbClient,
   params: {
     actor: AuthenticatedSessionUser | null;
     previewInfo?: RoleViewPreviewInfo | null;
@@ -90,87 +113,89 @@ function writeAuditLog(
     outcome: 'ALLOWED' | 'DENIED';
     reason?: string | null;
   },
-): void {
+): Promise<void> {
   const now = new Date().toISOString();
   const baseRole =
     params.actor?.roles.map((r) => r.name).join(', ') || params.actorRoleFallback || 'Anonyme';
   const actorRole = params.previewInfo
     ? `${baseRole} (vue : ${params.previewInfo.role_name})`
     : baseRole;
-  db.prepare(
+  await dbRun(
+    db,
     `INSERT INTO audit_logs (id, actor_id, actor_name, actor_role, action, target_type, target_id, target_label, session_id, previous_state, new_state, outcome, reason, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    createId('aud'),
-    params.actor?.id ?? null,
-    params.actor?.full_name ?? params.actorNameFallback ?? 'Système',
-    actorRole,
-    params.action,
-    params.targetType,
-    params.targetId ?? null,
-    params.targetLabel,
-    params.actor?.session_id ?? null,
-    params.previousState !== undefined ? JSON.stringify(params.previousState) : null,
-    params.newState !== undefined ? JSON.stringify(params.newState) : null,
-    params.outcome,
-    params.reason ?? null,
-    now,
+    [
+      createId('aud'),
+      params.actor?.id ?? null,
+      params.actor?.full_name ?? params.actorNameFallback ?? 'Système',
+      actorRole,
+      params.action,
+      params.targetType,
+      params.targetId ?? null,
+      params.targetLabel,
+      params.actor?.session_id ?? null,
+      params.previousState !== undefined ? JSON.stringify(params.previousState) : null,
+      params.newState !== undefined ? JSON.stringify(params.newState) : null,
+      params.outcome,
+      params.reason ?? null,
+      now,
+    ],
   );
 }
 
-function hydrateSessionUser(
-  db: DatabaseSync,
+async function hydrateSessionUser(
+  db: DbClient,
   userId: string,
   sessionId: string,
-): AuthenticatedSessionUser | null {
-  const userRow = db
-    .prepare(
-      'SELECT id, full_name, email, phone, department, status, mfa_enabled, must_change_password FROM user_profiles WHERE id = ?',
-    )
-    .get(userId) as
-    | {
-        id: string;
-        full_name: string;
-        email: string;
-        phone: string;
-        department: string;
-        status: AccountStatus;
-        mfa_enabled: number;
-        must_change_password: number;
-      }
-    | undefined;
+): Promise<AuthenticatedSessionUser | null> {
+  const userRow = await dbGet<{
+    id: string;
+    full_name: string;
+    email: string;
+    phone: string;
+    department: string;
+    status: AccountStatus;
+    mfa_enabled: number;
+    must_change_password: number;
+  }>(
+    db,
+    'SELECT id, full_name, email, phone, department, status, mfa_enabled, must_change_password FROM user_profiles WHERE id = ?',
+    [userId],
+  );
 
   if (!userRow) return null;
 
-  const roles = db
-    .prepare(
-      `SELECT r.id, r.code, r.name
-       FROM roles r
-       INNER JOIN user_roles ur ON ur.role_id = r.id
-       WHERE ur.user_id = ?`,
-    )
-    .all(userId) as unknown as UserRoleSummary[];
+  const roles = await dbAll<UserRoleSummary>(
+    db,
+    `SELECT r.id, r.code, r.name
+     FROM roles r
+     INNER JOIN user_roles ur ON ur.role_id = r.id
+     WHERE ur.user_id = ?`,
+    [userId],
+  );
 
-  const rawPerms = db
-    .prepare(
-      `SELECT DISTINCT p.id, p.code, p.module, p.action, p.resource, p.scope, p.requires_approval, p.label_fr
-       FROM permissions p
-       INNER JOIN role_permissions rp ON rp.permission_id = p.id
-       INNER JOIN user_roles ur ON ur.role_id = rp.role_id
-       WHERE ur.user_id = ?`,
-    )
-    .all(userId) as unknown as Array<
+  const rawPerms = await dbAll<
     Omit<Permission, 'requires_approval'> & { requires_approval: number }
-  >;
+  >(
+    db,
+    `SELECT DISTINCT p.id, p.code, p.module, p.action, p.resource, p.scope, p.requires_approval, p.label_fr
+     FROM permissions p
+     INNER JOIN role_permissions rp ON rp.permission_id = p.id
+     INNER JOIN user_roles ur ON ur.role_id = rp.role_id
+     WHERE ur.user_id = ?`,
+    [userId],
+  );
 
   const permissions: Permission[] = rawPerms.map((p) => ({
     ...p,
     requires_approval: Boolean(p.requires_approval),
   }));
 
-  const projRows = db
-    .prepare('SELECT project_id FROM user_projects WHERE user_id = ?')
-    .all(userId) as unknown as Array<{ project_id: string }>;
+  const projRows = await dbAll<{ project_id: string }>(
+    db,
+    'SELECT project_id FROM user_projects WHERE user_id = ?',
+    [userId],
+  );
 
   const is_super_admin = roles.some((r) => r.code === SUPER_ADMIN_ROLE_CODE);
   const is_dg = roles.some((r) => r.code === DG_ROLE_CODE);
@@ -193,12 +218,11 @@ function hydrateSessionUser(
   };
 }
 
-export function createApp(db: DatabaseSync) {
+export function createApp(db: DbClient) {
   const app = express();
   app.use(express.json({ limit: '22mb' }));
 
-  const dbList = db.prepare('PRAGMA database_list').all() as Array<{ name: string; file: string }>;
-  const isMemoryDb = !dbList[0]?.file;
+  const isMemoryDb = false;
   const cloudStorage = createCloudStorageDriver({ inMemoryOnly: isMemoryDb });
 
   function canRoleManageCloudPlans(evalUser: AuthenticatedSessionUser): boolean {
@@ -207,162 +231,166 @@ export function createApp(db: DatabaseSync) {
     return codes.has('ingenieur') || codes.has('chef_chantier');
   }
 
-  const requireAuth = (req: Request, res: Response, next: NextFunction) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentification requise.' });
-      return;
-    }
-    const rawToken = authHeader.slice(7).trim();
-    const sessionId = verifySignedSessionToken(rawToken);
-    if (!sessionId) {
-      res.status(401).json({ error: 'Jeton de session invalide.' });
-      return;
-    }
+  const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        res.status(401).json({ error: 'Authentification requise.' });
+        return;
+      }
+      const rawToken = authHeader.slice(7).trim();
+      const sessionId = verifySignedSessionToken(rawToken);
+      if (!sessionId) {
+        res.status(401).json({ error: 'Jeton de session invalide.' });
+        return;
+      }
 
-    const sessionRow = db
-      .prepare('SELECT * FROM user_sessions WHERE id = ?')
-      .get(sessionId) as
-      | {
-          id: string;
-          user_id: string;
-          is_revoked: number;
-          expires_at: string;
+      const sessionRow = await dbGet<{
+        id: string;
+        user_id: string;
+        is_revoked: number;
+        expires_at: string;
+      }>(db, 'SELECT * FROM user_sessions WHERE id = ?', [sessionId]);
+
+      if (!sessionRow || Number(sessionRow.is_revoked) === 1) {
+        res.status(401).json({ error: 'Session révoquée ou expirée.' });
+        return;
+      }
+      if (new Date(sessionRow.expires_at).getTime() <= Date.now()) {
+        res.status(401).json({ error: 'Session expirée. Veuillez vous reconnecter.' });
+        return;
+      }
+
+      const user = await hydrateSessionUser(db, sessionRow.user_id, sessionId);
+      if (!user || user.status !== 'active') {
+        res.status(401).json({ error: 'Compte inactif ou suspendu.' });
+        return;
+      }
+
+      await dbRun(db, 'UPDATE user_sessions SET last_seen_at = ? WHERE id = ?', [
+        new Date().toISOString(),
+        sessionId,
+      ]);
+      req.authUser = user;
+      req.effectiveUser = user;
+
+      const rawPreviewRoleId = req.headers['x-preview-role-id'];
+      const previewRoleId = typeof rawPreviewRoleId === 'string' ? rawPreviewRoleId.trim() : '';
+      const rawPreviewUserId = req.headers['x-preview-user-id'];
+      const previewUserId = typeof rawPreviewUserId === 'string' ? rawPreviewUserId.trim() : '';
+
+      if (previewRoleId) {
+        if (!user.is_super_admin || user.is_dg) {
+          await writeAuditLog(db, {
+            actor: user,
+            action: 'ROLE_VIEW_IMPERSONATION_ATTEMPT',
+            targetType: 'roles',
+            targetId: previewRoleId,
+            targetLabel: previewRoleId,
+            outcome: 'DENIED',
+            reason: "Tentative non autorisée d'inspection de vue d'un autre rôle.",
+          });
+          res.status(403).json({
+            error: 'Seul le Super Administrateur peut inspecter les vues des autres rôles.',
+          });
+          return;
         }
-      | undefined;
 
-    if (!sessionRow || sessionRow.is_revoked === 1) {
-      res.status(401).json({ error: 'Session révoquée ou expirée.' });
-      return;
-    }
-    if (new Date(sessionRow.expires_at).getTime() <= Date.now()) {
-      res.status(401).json({ error: 'Session expirée. Veuillez vous reconnecter.' });
-      return;
-    }
+        const roleRow = await dbGet<{ id: string; code: string; name: string }>(
+          db,
+          'SELECT id, code, name FROM roles WHERE id = ?',
+          [previewRoleId],
+        );
 
-    const user = hydrateSessionUser(db, sessionRow.user_id, sessionId);
-    if (!user || user.status !== 'active') {
-      res.status(401).json({ error: 'Compte inactif ou suspendu.' });
-      return;
-    }
+        if (!roleRow) {
+          res.status(404).json({ error: 'Rôle inspecté introuvable.' });
+          return;
+        }
 
-    db.prepare('UPDATE user_sessions SET last_seen_at = ? WHERE id = ?').run(
-      new Date().toISOString(),
-      sessionId,
-    );
-    req.authUser = user;
-    req.effectiveUser = user;
-
-    const rawPreviewRoleId = req.headers['x-preview-role-id'];
-    const previewRoleId = typeof rawPreviewRoleId === 'string' ? rawPreviewRoleId.trim() : '';
-    const rawPreviewUserId = req.headers['x-preview-user-id'];
-    const previewUserId = typeof rawPreviewUserId === 'string' ? rawPreviewUserId.trim() : '';
-
-    if (previewRoleId) {
-      if (!user.is_super_admin || user.is_dg) {
-        writeAuditLog(db, {
-          actor: user,
-          action: 'ROLE_VIEW_IMPERSONATION_ATTEMPT',
-          targetType: 'roles',
-          targetId: previewRoleId,
-          targetLabel: previewRoleId,
-          outcome: 'DENIED',
-          reason: 'Tentative non autorisée d\'inspection de vue d\'un autre rôle.',
-        });
-        res.status(403).json({
-          error: 'Seul le Super Administrateur peut inspecter les vues des autres rôles.',
-        });
-        return;
-      }
-
-      const roleRow = db
-        .prepare('SELECT id, code, name FROM roles WHERE id = ?')
-        .get(previewRoleId) as { id: string; code: string; name: string } | undefined;
-
-      if (!roleRow) {
-        res.status(404).json({ error: 'Rôle inspecté introuvable.' });
-        return;
-      }
-
-      const roleRawPerms = db
-        .prepare(
+        const roleRawPerms = await dbAll<
+          Omit<Permission, 'requires_approval'> & { requires_approval: number }
+        >(
+          db,
           `SELECT p.id, p.code, p.module, p.action, p.resource, p.scope, p.requires_approval, p.label_fr
            FROM permissions p
            INNER JOIN role_permissions rp ON rp.permission_id = p.id
            WHERE rp.role_id = ?`,
-        )
-        .all(roleRow.id) as unknown as Array<
-        Omit<Permission, 'requires_approval'> & { requires_approval: number }
-      >;
+          [roleRow.id],
+        );
 
-      const rolePerms: Permission[] = roleRawPerms.map((p) => ({
-        ...p,
-        requires_approval: Boolean(p.requires_approval),
-      }));
+        const rolePerms: Permission[] = roleRawPerms.map((p) => ({
+          ...p,
+          requires_approval: Boolean(p.requires_approval),
+        }));
 
-      let assignedProjectIds: string[] = [];
-      let scopedUserName: string | null = null;
-      let resolvedScopedUserId: string | null = null;
+        let assignedProjectIds: string[] = [];
+        let scopedUserName: string | null = null;
+        let resolvedScopedUserId: string | null = null;
 
-      if (previewUserId === '__none__') {
-        assignedProjectIds = [];
-        resolvedScopedUserId = '__none__';
-        scopedUserName = 'Aucun chantier affecté';
-      } else if (previewUserId) {
-        const scopedUser = db
-          .prepare('SELECT id, full_name FROM user_profiles WHERE id = ?')
-          .get(previewUserId) as { id: string; full_name: string } | undefined;
-        if (!scopedUser) {
-          res.status(404).json({ error: 'Collaborateur de périmètre introuvable.' });
+        if (previewUserId === '__none__') {
+          assignedProjectIds = [];
+          resolvedScopedUserId = '__none__';
+          scopedUserName = 'Aucun chantier affecté';
+        } else if (previewUserId) {
+          const scopedUser = await dbGet<{ id: string; full_name: string }>(
+            db,
+            'SELECT id, full_name FROM user_profiles WHERE id = ?',
+            [previewUserId],
+          );
+          if (!scopedUser) {
+            res.status(404).json({ error: 'Collaborateur de périmètre introuvable.' });
+            return;
+          }
+          const scopedProjs = await dbAll<{ project_id: string }>(
+            db,
+            'SELECT project_id FROM user_projects WHERE user_id = ?',
+            [scopedUser.id],
+          );
+          assignedProjectIds = scopedProjs.map((p) => p.project_id);
+          resolvedScopedUserId = scopedUser.id;
+          scopedUserName = scopedUser.full_name;
+        } else {
+          const allProjs = await dbAll<{ id: string }>(db, 'SELECT id FROM projects');
+          assignedProjectIds = allProjs.map((p) => p.id);
+        }
+
+        const built = buildPreviewUser(user, {
+          role: roleRow,
+          permissions: rolePerms,
+          assignedProjectIds,
+        });
+
+        if (!built.allowed || !built.effectiveUser) {
+          res.status(400).json({ error: built.reason ?? 'Mode aperçu invalide.' });
           return;
         }
-        const scopedProjs = db
-          .prepare('SELECT project_id FROM user_projects WHERE user_id = ?')
-          .all(scopedUser.id) as unknown as Array<{ project_id: string }>;
-        assignedProjectIds = scopedProjs.map((p) => p.project_id);
-        resolvedScopedUserId = scopedUser.id;
-        scopedUserName = scopedUser.full_name;
-      } else {
-        const allProjs = db
-          .prepare('SELECT id FROM projects')
-          .all() as unknown as Array<{ id: string }>;
-        assignedProjectIds = allProjs.map((p) => p.id);
+
+        req.effectiveUser = built.effectiveUser;
+        req.previewInfo = {
+          role_id: roleRow.id,
+          role_code: roleRow.code,
+          role_name: roleRow.name,
+          scoped_user_id: resolvedScopedUserId,
+          scoped_user_name: scopedUserName,
+        };
       }
 
-      const built = buildPreviewUser(user, {
-        role: roleRow,
-        permissions: rolePerms,
-        assignedProjectIds,
-      });
-
-      if (!built.allowed || !built.effectiveUser) {
-        res.status(400).json({ error: built.reason ?? 'Mode aperçu invalide.' });
-        return;
-      }
-
-      req.effectiveUser = built.effectiveUser;
-      req.previewInfo = {
-        role_id: roleRow.id,
-        role_code: roleRow.code,
-        role_name: roleRow.name,
-        scoped_user_id: resolvedScopedUserId,
-        scoped_user_name: scopedUserName,
-      };
+      next();
+    } catch (err) {
+      next(err);
     }
-
-    next();
   };
 
-  function enforceAccess(
+  async function enforceAccess(
     req: Request,
     res: Response,
     reqSpec: AccessRequirement,
     auditMeta?: { action: string; targetType: string; targetId?: string | null; targetLabel: string },
-  ): boolean {
+  ): Promise<boolean> {
     const evalUser = req.effectiveUser ?? req.authUser ?? null;
     const result = evaluateAccess(evalUser, reqSpec);
     if (!result.allowed) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor: req.authUser ?? null,
         previewInfo: req.previewInfo ?? null,
         action: auditMeta?.action ?? `${reqSpec.module.toUpperCase()}_${reqSpec.action.toUpperCase()}`,
@@ -381,29 +409,33 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 1. BOOTSTRAP INITIAL SUPER ADMIN (Section 2.3)
   // =========================================================================
-  app.get('/api/bootstrap/status', (_req, res) => {
-    const row = db
-      .prepare('SELECT is_completed, bootstrapped_at FROM admin_bootstrap WHERE id = ?')
-      .get('singleton') as { is_completed: number; bootstrapped_at: string | null };
-    const sec = getSecuritySettingsRow(db);
+  app.get('/api/bootstrap/status', async (_req, res) => {
+    const row = await dbGet<{ is_completed: number; bootstrapped_at: string | null }>(
+      db,
+      'SELECT is_completed, bootstrapped_at FROM admin_bootstrap WHERE id = ?',
+      ['singleton'],
+    );
+    const sec = await getSecuritySettingsRow(db);
     res.json({
       is_completed: Boolean(row?.is_completed),
       bootstrapped_at: row?.bootstrapped_at ?? null,
-      min_password_length: sec.min_password_length,
+      min_password_length: Number(sec.min_password_length),
     });
   });
 
-  app.post('/api/bootstrap', (req, res) => {
+  app.post('/api/bootstrap', async (req, res) => {
     const { full_name, email, password, enable_mfa, seed_demo_team, demo_team_password } =
       req.body ?? {};
-    const sec = getSecuritySettingsRow(db);
+    const sec = await getSecuritySettingsRow(db);
 
-    const bootstrapState = db
-      .prepare('SELECT is_completed FROM admin_bootstrap WHERE id = ?')
-      .get('singleton') as { is_completed: number };
+    const bootstrapState = await dbGet<{ is_completed: number }>(
+      db,
+      'SELECT is_completed FROM admin_bootstrap WHERE id = ?',
+      ['singleton'],
+    );
 
-    if (bootstrapState?.is_completed === 1) {
-      writeAuditLog(db, {
+    if (Number(bootstrapState?.is_completed) === 1) {
+      await writeAuditLog(db, {
         actor: null,
         actorNameFallback: String(email || 'Inconnu'),
         actorRoleFallback: 'Tentative Bootstrap',
@@ -433,13 +465,13 @@ export function createApp(db: DatabaseSync) {
       res.status(400).json({ error: 'Adresse e-mail professionnelle invalide.' });
       return;
     }
-    if (rawPassword.length < sec.min_password_length) {
+    if (rawPassword.length < Number(sec.min_password_length)) {
       res.status(400).json({
         error: `Le mot de passe doit contenir au moins ${sec.min_password_length} caractères.`,
       });
       return;
     }
-    if (seed_demo_team && String(demo_team_password || '').length < sec.min_password_length) {
+    if (seed_demo_team && String(demo_team_password || '').length < Number(sec.min_password_length)) {
       res.status(400).json({
         error: `Le mot de passe initial de l'équipe métier doit contenir au moins ${sec.min_password_length} caractères.`,
       });
@@ -449,89 +481,114 @@ export function createApp(db: DatabaseSync) {
     const now = new Date().toISOString();
     const superAdminId = createId('usr');
     const sessionId = createId('sess');
-    const expiresAt = new Date(Date.now() + sec.session_timeout_minutes * 60_000).toISOString();
+    const expiresAt = new Date(
+      Date.now() + Number(sec.session_timeout_minutes) * 60_000,
+    ).toISOString();
     const mfaSecret = enable_mfa ? generateTotpSecret() : null;
     const passwordHash = hashPassword(rawPassword);
 
     try {
-      db.exec('BEGIN IMMEDIATE');
-      const checkAgain = db
-        .prepare('SELECT is_completed FROM admin_bootstrap WHERE id = ?')
-        .get('singleton') as { is_completed: number };
-      if (checkAgain.is_completed === 1) {
-        db.exec('ROLLBACK');
-        res.status(409).json({ error: 'Bootstrap déjà verrouillé.' });
-        return;
+      const tx = await db.transaction('write');
+      try {
+        const checkAgainRes = await tx.execute({
+          sql: 'SELECT is_completed FROM admin_bootstrap WHERE id = ?',
+          args: ['singleton'],
+        });
+        const checkAgain = checkAgainRes.rows[0] as unknown as { is_completed: number } | undefined;
+        if (Number(checkAgain?.is_completed) === 1) {
+          await tx.rollback();
+          res.status(409).json({ error: 'Bootstrap déjà verrouillé.' });
+          return;
+        }
+
+        await tx.execute({
+          sql: `INSERT INTO user_profiles (id, full_name, email, phone, department, password_hash, status, mfa_enabled, mfa_secret, must_change_password, created_at, updated_at)
+                VALUES (?, ?, ?, '+237 699 00 00 00', 'Administration Système', ?, 'active', ?, ?, 0, ?, ?)`,
+          args: [
+            superAdminId,
+            cleanName,
+            cleanEmail,
+            passwordHash,
+            enable_mfa ? 1 : 0,
+            mfaSecret,
+            now,
+            now,
+          ],
+        });
+
+        await tx.execute({
+          sql: 'INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)',
+          args: [superAdminId, 'role_super_admin', superAdminId, now],
+        });
+
+        await tx.execute({
+          sql: `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
+                VALUES (?, ?, NULL, 'active', 'Bootstrap initial sécurisé', ?, ?)`,
+          args: [createId('st'), superAdminId, superAdminId, now],
+        });
+
+        await tx.execute({
+          sql: `UPDATE admin_bootstrap SET is_completed = 1, super_admin_id = ?, bootstrapped_at = ?, operator_note = ? WHERE id = 'singleton'`,
+          args: [superAdminId, now, `Initialisé par ${cleanEmail}`],
+        });
+
+        await tx.execute({
+          sql: `INSERT INTO user_sessions (id, user_id, user_agent, ip_address, is_revoked, created_at, last_seen_at, expires_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+          args: [
+            sessionId,
+            superAdminId,
+            String(req.headers['user-agent'] || 'Navigateur Web'),
+            getClientIp(req),
+            now,
+            now,
+            expiresAt,
+          ],
+        });
+
+        await tx.execute({
+          sql: `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+                VALUES (?, ?, ?, 'SUCCESS', 'Première connexion après Bootstrap', ?, ?, ?)`,
+          args: [
+            createId('log'),
+            superAdminId,
+            cleanEmail,
+            getClientIp(req),
+            String(req.headers['user-agent'] || 'Navigateur Web'),
+            now,
+          ],
+        });
+
+        await tx.commit();
+      } catch (innerErr) {
+        await tx.rollback();
+        throw innerErr;
       }
-
-      db.prepare(
-        `INSERT INTO user_profiles (id, full_name, email, phone, department, password_hash, status, mfa_enabled, mfa_secret, must_change_password, created_at, updated_at)
-         VALUES (?, ?, ?, '+237 699 00 00 00', 'Administration Système', ?, 'active', ?, ?, 0, ?, ?)`,
-      ).run(superAdminId, cleanName, cleanEmail, passwordHash, enable_mfa ? 1 : 0, mfaSecret, now, now);
-
-      db.prepare(
-        'INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)',
-      ).run(superAdminId, 'role_super_admin', superAdminId, now);
-
-      db.prepare(
-        `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
-         VALUES (?, ?, NULL, 'active', 'Bootstrap initial sécurisé', ?, ?)`,
-      ).run(createId('st'), superAdminId, superAdminId, now);
-
-      db.prepare(
-        `UPDATE admin_bootstrap SET is_completed = 1, super_admin_id = ?, bootstrapped_at = ?, operator_note = ? WHERE id = 'singleton'`,
-      ).run(superAdminId, now, `Initialisé par ${cleanEmail}`);
 
       if (seed_demo_team) {
         const teamHash = hashPassword(String(demo_team_password));
-        seedDemoTeamAndOperations(db, superAdminId, teamHash);
+        await seedDemoTeamAndOperations(db, superAdminId, teamHash);
       }
-
-      db.prepare(
-        `INSERT INTO user_sessions (id, user_id, user_agent, ip_address, is_revoked, created_at, last_seen_at, expires_at)
-         VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
-      ).run(
-        sessionId,
-        superAdminId,
-        String(req.headers['user-agent'] || 'Navigateur Web'),
-        getClientIp(req),
-        now,
-        now,
-        expiresAt,
-      );
-
-      db.prepare(
-        `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
-         VALUES (?, ?, ?, 'SUCCESS', 'Première connexion après Bootstrap', ?, ?, ?)`,
-      ).run(
-        createId('log'),
-        superAdminId,
-        cleanEmail,
-        getClientIp(req),
-        String(req.headers['user-agent'] || 'Navigateur Web'),
-        now,
-      );
-
-      db.exec('COMMIT');
     } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore
-      }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur lors du bootstrap.' });
+      res
+        .status(500)
+        .json({ error: err instanceof Error ? err.message : 'Erreur lors du bootstrap.' });
       return;
     }
 
-    const hydratedUser = hydrateSessionUser(db, superAdminId, sessionId);
-    writeAuditLog(db, {
+    const hydratedUser = await hydrateSessionUser(db, superAdminId, sessionId);
+    await writeAuditLog(db, {
       actor: hydratedUser,
       action: 'BOOTSTRAP_INIT',
       targetType: 'user_profiles',
       targetId: superAdminId,
       targetLabel: `${cleanName} (${cleanEmail})`,
       previousState: { is_completed: false },
-      newState: { is_completed: true, super_admin_id: superAdminId, mfa_enabled: Boolean(enable_mfa) },
+      newState: {
+        is_completed: true,
+        super_admin_id: superAdminId,
+        mfa_enabled: Boolean(enable_mfa),
+      },
       outcome: 'ALLOWED',
       reason: 'Création unique du Super Administrateur et verrouillage du script de Bootstrap.',
     });
@@ -546,125 +603,138 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 2. AUTHENTIFICATION, INVITATIONS & SESSIONS
   // =========================================================================
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const { email, password, totp_code } = req.body ?? {};
     const cleanEmail = String(email || '').trim().toLowerCase();
     const rawPassword = String(password || '');
     const ip = getClientIp(req);
     const ua = String(req.headers['user-agent'] || 'Navigateur Web');
     const now = new Date().toISOString();
-    const sec = getSecuritySettingsRow(db);
+    const sec = await getSecuritySettingsRow(db);
 
     if (!cleanEmail || !rawPassword) {
       res.status(400).json({ error: 'E-mail et mot de passe requis.' });
       return;
     }
 
-    const userRow = db
-      .prepare('SELECT * FROM user_profiles WHERE LOWER(email) = ?')
-      .get(cleanEmail) as
-      | {
-          id: string;
-          full_name: string;
-          email: string;
-          password_hash: string | null;
-          status: AccountStatus;
-          mfa_enabled: number;
-          mfa_secret: string | null;
-          failed_login_attempts: number;
-        }
-      | undefined;
+    const userRow = await dbGet<{
+      id: string;
+      full_name: string;
+      email: string;
+      password_hash: string | null;
+      status: AccountStatus;
+      mfa_enabled: number;
+      mfa_secret: string | null;
+      failed_login_attempts: number;
+    }>(db, 'SELECT * FROM user_profiles WHERE LOWER(email) = ?', [cleanEmail]);
 
     if (!userRow) {
-      db.prepare(
+      await dbRun(
+        db,
         `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
          VALUES (?, NULL, ?, 'FAILED', 'Compte inexistant', ?, ?, ?)`,
-      ).run(createId('log'), cleanEmail, ip, ua, now);
+        [createId('log'), cleanEmail, ip, ua, now],
+      );
       res.status(401).json({ error: 'Identifiants incorrects.' });
       return;
     }
 
     const statusCheck = canUserAuthenticate(userRow.status);
     if (!statusCheck.allowed) {
-      db.prepare(
+      await dbRun(
+        db,
         `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
          VALUES (?, ?, ?, 'FAILED', ?, ?, ?, ?)`,
-      ).run(createId('log'), userRow.id, cleanEmail, statusCheck.reason ?? 'Compte bloqué', ip, ua, now);
+        [createId('log'), userRow.id, cleanEmail, statusCheck.reason ?? 'Compte bloqué', ip, ua, now],
+      );
       res.status(403).json({ error: statusCheck.reason });
       return;
     }
 
     if (!userRow.password_hash || !verifyPassword(rawPassword, userRow.password_hash)) {
-      const nextFails = (userRow.failed_login_attempts || 0) + 1;
-      db.prepare('UPDATE user_profiles SET failed_login_attempts = ?, updated_at = ? WHERE id = ?').run(
-        nextFails,
-        now,
-        userRow.id,
+      const nextFails = (Number(userRow.failed_login_attempts) || 0) + 1;
+      await dbRun(
+        db,
+        'UPDATE user_profiles SET failed_login_attempts = ?, updated_at = ? WHERE id = ?',
+        [nextFails, now, userRow.id],
       );
-      db.prepare(
+      await dbRun(
+        db,
         `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
          VALUES (?, ?, ?, 'FAILED', 'Mot de passe incorrect', ?, ?, ?)`,
-      ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
+        [createId('log'), userRow.id, cleanEmail, ip, ua, now],
+      );
       res.status(401).json({ error: 'Identifiants incorrects.' });
       return;
     }
 
     // Check MFA if enabled
-    if (userRow.mfa_enabled === 1 && userRow.mfa_secret) {
+    if (Number(userRow.mfa_enabled) === 1 && userRow.mfa_secret) {
       if (!totp_code) {
-        db.prepare(
+        await dbRun(
+          db,
           `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
            VALUES (?, ?, ?, 'MFA_REQUIRED', 'Code MFA requis', ?, ?, ?)`,
-        ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
+          [createId('log'), userRow.id, cleanEmail, ip, ua, now],
+        );
         res.json({ mfa_required: true });
         return;
       }
       if (!verifyTotpCode(userRow.mfa_secret, String(totp_code))) {
-        db.prepare(
+        await dbRun(
+          db,
           `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
            VALUES (?, ?, ?, 'FAILED', 'Code MFA invalide', ?, ?, ?)`,
-        ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
-        res.status(401).json({ error: 'Code d\'authentification multifacteur (MFA) invalide.' });
+          [createId('log'), userRow.id, cleanEmail, ip, ua, now],
+        );
+        res.status(401).json({ error: "Code d'authentification multifacteur (MFA) invalide." });
         return;
       }
     }
 
-    db.prepare('UPDATE user_profiles SET failed_login_attempts = 0, updated_at = ? WHERE id = ?').run(
-      now,
-      userRow.id,
+    await dbRun(
+      db,
+      'UPDATE user_profiles SET failed_login_attempts = 0, updated_at = ? WHERE id = ?',
+      [now, userRow.id],
     );
 
     const sessionId = createId('sess');
-    const expiresAt = new Date(Date.now() + sec.session_timeout_minutes * 60_000).toISOString();
+    const expiresAt = new Date(
+      Date.now() + Number(sec.session_timeout_minutes) * 60_000,
+    ).toISOString();
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO user_sessions (id, user_id, user_agent, ip_address, is_revoked, created_at, last_seen_at, expires_at)
        VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
-    ).run(sessionId, userRow.id, ua, ip, now, now, expiresAt);
+      [sessionId, userRow.id, ua, ip, now, now, expiresAt],
+    );
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
        VALUES (?, ?, ?, 'SUCCESS', 'Connexion réussie', ?, ?, ?)`,
-    ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
+      [createId('log'), userRow.id, cleanEmail, ip, ua, now],
+    );
 
-    const hydratedUser = hydrateSessionUser(db, userRow.id, sessionId);
+    const hydratedUser = await hydrateSessionUser(db, userRow.id, sessionId);
     res.json({
       token: signSessionId(sessionId),
       user: hydratedUser,
     });
   });
 
-  app.post('/api/auth/activate', (req, res) => {
+  app.post('/api/auth/activate', async (req, res) => {
     const { token, new_password } = req.body ?? {};
     const rawToken = String(token || '').trim();
     const pwd = String(new_password || '');
-    const sec = getSecuritySettingsRow(db);
+    const sec = await getSecuritySettingsRow(db);
 
     if (!rawToken) {
-      res.status(400).json({ error: 'Jeton d\'activation ou de réinitialisation manquant.' });
+      res.status(400).json({ error: "Jeton d'activation ou de réinitialisation manquant." });
       return;
     }
-    if (pwd.length < sec.min_password_length) {
+    if (pwd.length < Number(sec.min_password_length)) {
       res.status(400).json({
         error: `Le mot de passe doit contenir au moins ${sec.min_password_length} caractères.`,
       });
@@ -672,34 +742,34 @@ export function createApp(db: DatabaseSync) {
     }
 
     const tokenDigest = hashToken(rawToken);
-    const inv = db
-      .prepare('SELECT * FROM invitations WHERE token_hash = ?')
-      .get(tokenDigest) as
-      | {
-          id: string;
-          user_id: string;
-          email: string;
-          type: string;
-          expires_at: string;
-          used_at: string | null;
-        }
-      | undefined;
+    const inv = await dbGet<{
+      id: string;
+      user_id: string;
+      email: string;
+      type: string;
+      expires_at: string;
+      used_at: string | null;
+    }>(db, 'SELECT * FROM invitations WHERE token_hash = ?', [tokenDigest]);
 
     if (!inv || inv.used_at) {
       res.status(400).json({ error: 'Lien invalide ou déjà utilisé.' });
       return;
     }
     if (new Date(inv.expires_at).getTime() <= Date.now()) {
-      db.prepare("UPDATE user_profiles SET status = 'expired' WHERE id = ? AND status = 'invited'").run(
-        inv.user_id,
+      await dbRun(
+        db,
+        "UPDATE user_profiles SET status = 'expired' WHERE id = ? AND status = 'invited'",
+        [inv.user_id],
       );
       res.status(400).json({ error: 'Ce lien a expiré. Demandez un nouveau lien au Super Administrateur.' });
       return;
     }
 
-    const userRow = db
-      .prepare('SELECT id, full_name, email, status FROM user_profiles WHERE id = ?')
-      .get(inv.user_id) as { id: string; full_name: string; email: string; status: AccountStatus } | undefined;
+    const userRow = await dbGet<{ id: string; full_name: string; email: string; status: AccountStatus }>(
+      db,
+      'SELECT id, full_name, email, status FROM user_profiles WHERE id = ?',
+      [inv.user_id],
+    );
 
     if (!userRow || userRow.status === 'disabled' || userRow.status === 'suspended') {
       res.status(403).json({ error: 'Compte suspendu ou désactivé.' });
@@ -710,19 +780,23 @@ export function createApp(db: DatabaseSync) {
     const pwdHash = hashPassword(pwd);
     const nextStatus: AccountStatus = userRow.status === 'invited' ? 'active' : userRow.status;
 
-    db.prepare(
+    await dbRun(
+      db,
       'UPDATE user_profiles SET password_hash = ?, status = ?, must_change_password = 0, updated_at = ? WHERE id = ?',
-    ).run(pwdHash, nextStatus, now, userRow.id);
-    db.prepare('UPDATE invitations SET used_at = ? WHERE id = ?').run(now, inv.id);
+      [pwdHash, nextStatus, now, userRow.id],
+    );
+    await dbRun(db, 'UPDATE invitations SET used_at = ? WHERE id = ?', [now, inv.id]);
 
     if (userRow.status !== nextStatus) {
-      db.prepare(
+      await dbRun(
+        db,
         `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
          VALUES (?, ?, ?, ?, 'Activation via lien sécurisé', ?, ?)`,
-      ).run(createId('st'), userRow.id, userRow.status, nextStatus, userRow.id, now);
+        [createId('st'), userRow.id, userRow.status, nextStatus, userRow.id, now],
+      );
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: null,
       actorNameFallback: userRow.full_name,
       actorRoleFallback: 'Utilisateur',
@@ -738,11 +812,13 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true, email: userRow.email });
   });
 
-  app.post('/api/auth/logout', requireAuth, (req, res) => {
+  app.post('/api/auth/logout', requireAuth, async (req, res) => {
     const user = req.authUser!;
-    db.prepare(
+    await dbRun(
+      db,
       "UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'Déconnexion utilisateur' WHERE id = ?",
-    ).run(user.session_id);
+      [user.session_id],
+    );
     res.json({ success: true });
   });
 
@@ -757,10 +833,10 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.post('/api/admin/role-view-audit', requireAuth, (req, res) => {
+  app.post('/api/admin/role-view-audit', requireAuth, async (req, res) => {
     const actor = req.authUser!;
     if (!actor.is_super_admin || actor.is_dg) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor,
         action: 'INSPECT_ROLE_VIEW',
         targetType: 'roles',
@@ -774,7 +850,7 @@ export function createApp(db: DatabaseSync) {
 
     const { role_id, role_name, scoped_user_name } = req.body ?? {};
     const entering = Boolean(role_id);
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: entering ? 'INSPECT_ROLE_VIEW' : 'EXIT_ROLE_VIEW',
       targetType: 'roles',
@@ -784,27 +860,29 @@ export function createApp(db: DatabaseSync) {
         : 'Super Administrateur',
       outcome: 'ALLOWED',
       reason: entering
-        ? 'Inspection de la vue et du processus de travail d\'un rôle par le Super Administrateur.'
+        ? "Inspection de la vue et du processus de travail d'un rôle par le Super Administrateur."
         : 'Retour à la console complète Super Administrateur.',
     });
     res.json({ success: true });
   });
 
-  app.post('/api/me/change-password', requireAuth, (req, res) => {
+  app.post('/api/me/change-password', requireAuth, async (req, res) => {
     const user = req.authUser!;
     const { current_password, new_password } = req.body ?? {};
-    const sec = getSecuritySettingsRow(db);
+    const sec = await getSecuritySettingsRow(db);
 
-    const row = db
-      .prepare('SELECT password_hash FROM user_profiles WHERE id = ?')
-      .get(user.id) as { password_hash: string | null };
+    const row = await dbGet<{ password_hash: string | null }>(
+      db,
+      'SELECT password_hash FROM user_profiles WHERE id = ?',
+      [user.id],
+    );
 
     if (!row?.password_hash || !verifyPassword(String(current_password || ''), row.password_hash)) {
       res.status(400).json({ error: 'Mot de passe actuel incorrect.' });
       return;
     }
     const nextPwd = String(new_password || '');
-    if (nextPwd.length < sec.min_password_length) {
+    if (nextPwd.length < Number(sec.min_password_length)) {
       res.status(400).json({
         error: `Le nouveau mot de passe doit contenir au moins ${sec.min_password_length} caractères.`,
       });
@@ -812,11 +890,13 @@ export function createApp(db: DatabaseSync) {
     }
 
     const now = new Date().toISOString();
-    db.prepare(
+    await dbRun(
+      db,
       'UPDATE user_profiles SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?',
-    ).run(hashPassword(nextPwd), now, user.id);
+      [hashPassword(nextPwd), now, user.id],
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: user,
       action: 'SELF_PASSWORD_CHANGED',
       targetType: 'user_profiles',
@@ -828,14 +908,18 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.get('/api/me/security', requireAuth, (req, res) => {
+  app.get('/api/me/security', requireAuth, async (req, res) => {
     const user = req.authUser!;
-    const logins = db
-      .prepare('SELECT * FROM login_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
-      .all(user.id);
-    const sessions = db
-      .prepare('SELECT * FROM user_sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
-      .all(user.id) as unknown as Array<Record<string, unknown>>;
+    const logins = await dbAll(
+      db,
+      'SELECT * FROM login_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 30',
+      [user.id],
+    );
+    const sessions = await dbAll<Record<string, unknown>>(
+      db,
+      'SELECT * FROM user_sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 20',
+      [user.id],
+    );
 
     res.json({
       login_history: logins,
@@ -847,20 +931,24 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.post('/api/me/sessions/:sessionId/revoke', requireAuth, (req, res) => {
+  app.post('/api/me/sessions/:sessionId/revoke', requireAuth, async (req, res) => {
     const user = req.authUser!;
     const targetSessionId = String(req.params.sessionId);
-    const owned = db
-      .prepare('SELECT id FROM user_sessions WHERE id = ? AND user_id = ?')
-      .get(targetSessionId, user.id);
+    const owned = await dbGet(
+      db,
+      'SELECT id FROM user_sessions WHERE id = ? AND user_id = ?',
+      [targetSessionId, user.id],
+    );
     if (!owned) {
       res.status(404).json({ error: 'Session introuvable.' });
       return;
     }
-    db.prepare(
-      "UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'Révoquée par l\'utilisateur' WHERE id = ?",
-    ).run(targetSessionId);
-    writeAuditLog(db, {
+    await dbRun(
+      db,
+      "UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'Révoquée par l''utilisateur' WHERE id = ?",
+      [targetSessionId],
+    );
+    await writeAuditLog(db, {
       actor: user,
       action: 'SELF_SESSION_REVOKED',
       targetType: 'user_sessions',
@@ -871,38 +959,40 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.post('/api/me/mfa/setup', requireAuth, (req, res) => {
+  app.post('/api/me/mfa/setup', requireAuth, async (req, res) => {
     const user = req.authUser!;
     const secret = generateTotpSecret();
-    db.prepare('UPDATE user_profiles SET mfa_secret = ?, updated_at = ? WHERE id = ?').run(
+    await dbRun(db, 'UPDATE user_profiles SET mfa_secret = ?, updated_at = ? WHERE id = ?', [
       secret,
       new Date().toISOString(),
       user.id,
-    );
+    ]);
     const otpauthUrl = `otpauth://totp/GFN%20ENERGIES:${encodeURIComponent(user.email)}?secret=${secret}&issuer=GFN%20ENERGIES%20MANAGER`;
     res.json({ secret, otpauth_url: otpauthUrl });
   });
 
-  app.post('/api/me/mfa/enable', requireAuth, (req, res) => {
+  app.post('/api/me/mfa/enable', requireAuth, async (req, res) => {
     const user = req.authUser!;
     const { totp_code } = req.body ?? {};
-    const row = db
-      .prepare('SELECT mfa_secret FROM user_profiles WHERE id = ?')
-      .get(user.id) as { mfa_secret: string | null };
+    const row = await dbGet<{ mfa_secret: string | null }>(
+      db,
+      'SELECT mfa_secret FROM user_profiles WHERE id = ?',
+      [user.id],
+    );
 
     if (!row?.mfa_secret) {
-      res.status(400).json({ error: 'Veuillez d\'abord générer une clé MFA.' });
+      res.status(400).json({ error: "Veuillez d'abord générer une clé MFA." });
       return;
     }
     if (!verifyTotpCode(row.mfa_secret, String(totp_code || ''))) {
       res.status(400).json({ error: 'Code de vérification TOTP à 6 chiffres invalide.' });
       return;
     }
-    db.prepare('UPDATE user_profiles SET mfa_enabled = 1, updated_at = ? WHERE id = ?').run(
+    await dbRun(db, 'UPDATE user_profiles SET mfa_enabled = 1, updated_at = ? WHERE id = ?', [
       new Date().toISOString(),
       user.id,
-    );
-    writeAuditLog(db, {
+    ]);
+    await writeAuditLog(db, {
       actor: user,
       action: 'MFA_ENABLED',
       targetType: 'user_profiles',
@@ -913,28 +1003,34 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.post('/api/me/mfa/disable', requireAuth, (req, res) => {
+  app.post('/api/me/mfa/disable', requireAuth, async (req, res) => {
     const user = req.authUser!;
     const { current_password } = req.body ?? {};
-    const row = db
-      .prepare('SELECT password_hash FROM user_profiles WHERE id = ?')
-      .get(user.id) as { password_hash: string | null };
+    const row = await dbGet<{ password_hash: string | null }>(
+      db,
+      'SELECT password_hash FROM user_profiles WHERE id = ?',
+      [user.id],
+    );
     if (!row?.password_hash || !verifyPassword(String(current_password || ''), row.password_hash)) {
       res.status(400).json({ error: 'Mot de passe actuel incorrect.' });
       return;
     }
-    const sec = getSecuritySettingsRow(db);
-    if (sec.require_mfa_all === 1 || (user.is_super_admin && sec.require_mfa_admins === 1)) {
+    const sec = await getSecuritySettingsRow(db);
+    if (
+      Number(sec.require_mfa_all) === 1 ||
+      (user.is_super_admin && Number(sec.require_mfa_admins) === 1)
+    ) {
       res.status(403).json({
-        error: 'La politique de sécurité de l\'entreprise exige la MFA pour votre compte.',
+        error: "La politique de sécurité de l'entreprise exige la MFA pour votre compte.",
       });
       return;
     }
-    db.prepare('UPDATE user_profiles SET mfa_enabled = 0, mfa_secret = NULL, updated_at = ? WHERE id = ?').run(
-      new Date().toISOString(),
-      user.id,
+    await dbRun(
+      db,
+      'UPDATE user_profiles SET mfa_enabled = 0, mfa_secret = NULL, updated_at = ? WHERE id = ?',
+      [new Date().toISOString(), user.id],
     );
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: user,
       action: 'MFA_DISABLED',
       targetType: 'user_profiles',
@@ -948,55 +1044,60 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 4. SUPER ADMIN — UTILISATEURS, RÔLES, PERMISSIONS & SÉCURITÉ
   // =========================================================================
-  app.get('/api/users', requireAuth, (req, res) => {
+  app.get('/api/users', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'users', action: 'read' },
         { action: 'LIST_USERS', targetType: 'user_profiles', targetLabel: 'Annuaire utilisateurs' },
-      )
+      ))
     ) {
       return;
     }
 
-    const users = db
-      .prepare(
-        'SELECT id, full_name, email, phone, department, status, mfa_enabled, must_change_password, created_at, updated_at FROM user_profiles ORDER BY created_at DESC',
-      )
-      .all() as unknown as Array<Record<string, unknown>>;
+    const users = await dbAll<Record<string, unknown>>(
+      db,
+      'SELECT id, full_name, email, phone, department, status, mfa_enabled, must_change_password, created_at, updated_at FROM user_profiles ORDER BY created_at DESC',
+    );
 
-    const enriched = users.map((u) => {
-      const roles = db
-        .prepare(
+    const enriched = await Promise.all(
+      users.map(async (u) => {
+        const roles = await dbAll(
+          db,
           `SELECT r.id, r.code, r.name FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?`,
-        )
-        .all(String(u.id));
-      const projects = db
-        .prepare(
+          [String(u.id)],
+        );
+        const projects = await dbAll(
+          db,
           `SELECT p.id, p.code, p.name, up.site_role FROM projects p INNER JOIN user_projects up ON up.project_id = p.id WHERE up.user_id = ?`,
-        )
-        .all(String(u.id));
-      return {
-        ...u,
-        mfa_enabled: Boolean(u.mfa_enabled),
-        must_change_password: Boolean(u.must_change_password),
-        roles,
-        projects,
-      };
-    });
+          [String(u.id)],
+        );
+        return {
+          ...u,
+          mfa_enabled: Boolean(u.mfa_enabled),
+          must_change_password: Boolean(u.must_change_password),
+          roles,
+          projects,
+        };
+      }),
+    );
 
     res.json({ users: enriched });
   });
 
-  app.post('/api/users', requireAuth, (req, res) => {
+  app.post('/api/users', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'users', action: 'create' },
-        { action: 'CREATE_USER', targetType: 'user_profiles', targetLabel: String(req.body?.email || 'Nouvel utilisateur') },
-      )
+        {
+          action: 'CREATE_USER',
+          targetType: 'user_profiles',
+          targetLabel: String(req.body?.email || 'Nouvel utilisateur'),
+        },
+      ))
     ) {
       return;
     }
@@ -1008,7 +1109,7 @@ export function createApp(db: DatabaseSync) {
     const cleanEmail = String(email || '').trim().toLowerCase();
     const roleIds: string[] = Array.isArray(role_ids) ? role_ids.map(String) : [];
     const projectIds: string[] = Array.isArray(project_ids) ? project_ids.map(String) : [];
-    const sec = getSecuritySettingsRow(db);
+    const sec = await getSecuritySettingsRow(db);
 
     if (cleanName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       res.status(400).json({ error: 'Nom complet et e-mail professionnel valide requis.' });
@@ -1019,16 +1120,20 @@ export function createApp(db: DatabaseSync) {
       return;
     }
 
-    const existing = db.prepare('SELECT id FROM user_profiles WHERE LOWER(email) = ?').get(cleanEmail);
+    const existing = await dbGet(db, 'SELECT id FROM user_profiles WHERE LOWER(email) = ?', [
+      cleanEmail,
+    ]);
     if (existing) {
       res.status(409).json({ error: 'Un compte avec cette adresse e-mail existe déjà.' });
       return;
     }
 
     const placeholders = roleIds.map(() => '?').join(',');
-    const targetRoles = db
-      .prepare(`SELECT id, code, name FROM roles WHERE id IN (${placeholders})`)
-      .all(...roleIds) as unknown as Array<{ id: string; code: string; name: string }>;
+    const targetRoles = await dbAll<{ id: string; code: string; name: string }>(
+      db,
+      `SELECT id, code, name FROM roles WHERE id IN (${placeholders})`,
+      roleIds,
+    );
 
     if (targetRoles.length !== roleIds.length) {
       res.status(400).json({ error: 'Un ou plusieurs rôles sélectionnés sont introuvables.' });
@@ -1040,7 +1145,7 @@ export function createApp(db: DatabaseSync) {
       targetRoles.map((r) => r.code),
     );
     if (!assignGuard.allowed) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor,
         action: 'ASSIGN_PROTECTED_ROLE',
         targetType: 'user_profiles',
@@ -1053,7 +1158,7 @@ export function createApp(db: DatabaseSync) {
     }
 
     const isDirect = mode === 'direct';
-    if (isDirect && String(initial_password || '').length < sec.min_password_length) {
+    if (isDirect && String(initial_password || '').length < Number(sec.min_password_length)) {
       res.status(400).json({
         error: `Le mot de passe initial doit contenir au moins ${sec.min_password_length} caractères.`,
       });
@@ -1065,53 +1170,60 @@ export function createApp(db: DatabaseSync) {
     const status: AccountStatus = isDirect ? 'active' : 'invited';
     const pwdHash = isDirect ? hashPassword(String(initial_password)) : null;
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO user_profiles (id, full_name, email, phone, department, password_hash, status, mfa_enabled, must_change_password, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-    ).run(
-      userId,
-      cleanName,
-      cleanEmail,
-      String(phone || '').trim(),
-      String(department || '').trim(),
-      pwdHash,
-      status,
-      isDirect ? 1 : 0,
-      now,
-      now,
+      [
+        userId,
+        cleanName,
+        cleanEmail,
+        String(phone || '').trim(),
+        String(department || '').trim(),
+        pwdHash,
+        status,
+        isDirect ? 1 : 0,
+        now,
+        now,
+      ],
     );
 
     for (const rid of roleIds) {
-      db.prepare('INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)').run(
-        userId,
-        rid,
-        actor.id,
-        now,
+      await dbRun(
+        db,
+        'INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)',
+        [userId, rid, actor.id, now],
       );
     }
 
     for (const pid of projectIds) {
-      db.prepare(
+      await dbRun(
+        db,
         'INSERT OR IGNORE INTO user_projects (user_id, project_id, site_role, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(userId, pid, targetRoles[0].name, actor.id, now);
+        [userId, pid, targetRoles[0].name, actor.id, now],
+      );
     }
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
        VALUES (?, ?, NULL, ?, 'Création de compte par Super Administrateur', ?, ?)`,
-    ).run(createId('st'), userId, status, actor.id, now);
+      [createId('st'), userId, status, actor.id, now],
+    );
 
     let activationToken: string | null = null;
     if (!isDirect) {
       activationToken = generateOpaqueToken();
       const expiresAt = new Date(Date.now() + 72 * 3600_000).toISOString();
-      db.prepare(
+      await dbRun(
+        db,
         `INSERT INTO invitations (id, user_id, email, token_hash, type, expires_at, created_by, created_at)
          VALUES (?, ?, ?, ?, 'activation', ?, ?, ?)`,
-      ).run(createId('inv'), userId, cleanEmail, hashToken(activationToken), expiresAt, actor.id, now);
+        [createId('inv'), userId, cleanEmail, hashToken(activationToken), expiresAt, actor.id, now],
+      );
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'CREATE_USER',
       targetType: 'user_profiles',
@@ -1132,15 +1244,20 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.put('/api/users/:id/roles', requireAuth, (req, res) => {
+  app.put('/api/users/:id/roles', requireAuth, async (req, res) => {
     const targetUserId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'roles', action: 'admin' },
-        { action: 'UPDATE_USER_ROLES', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
-      )
+        {
+          action: 'UPDATE_USER_ROLES',
+          targetType: 'user_profiles',
+          targetId: targetUserId,
+          targetLabel: targetUserId,
+        },
+      ))
     ) {
       return;
     }
@@ -1152,19 +1269,21 @@ export function createApp(db: DatabaseSync) {
       return;
     }
 
-    const targetUser = db
-      .prepare('SELECT id, full_name, email FROM user_profiles WHERE id = ?')
-      .get(targetUserId) as { id: string; full_name: string; email: string } | undefined;
+    const targetUser = await dbGet<{ id: string; full_name: string; email: string }>(
+      db,
+      'SELECT id, full_name, email FROM user_profiles WHERE id = ?',
+      [targetUserId],
+    );
     if (!targetUser) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
     }
 
-    const currentRoles = db
-      .prepare(
-        'SELECT r.id, r.code, r.name FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?',
-      )
-      .all(targetUserId) as unknown as Array<{ id: string; code: string; name: string }>;
+    const currentRoles = await dbAll<{ id: string; code: string; name: string }>(
+      db,
+      'SELECT r.id, r.code, r.name FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?',
+      [targetUserId],
+    );
 
     if (currentRoles.some((r) => r.code === SUPER_ADMIN_ROLE_CODE)) {
       res.status(403).json({
@@ -1174,16 +1293,18 @@ export function createApp(db: DatabaseSync) {
     }
 
     const placeholders = roleIds.map(() => '?').join(',');
-    const nextRoles = db
-      .prepare(`SELECT id, code, name FROM roles WHERE id IN (${placeholders})`)
-      .all(...roleIds) as unknown as Array<{ id: string; code: string; name: string }>;
+    const nextRoles = await dbAll<{ id: string; code: string; name: string }>(
+      db,
+      `SELECT id, code, name FROM roles WHERE id IN (${placeholders})`,
+      roleIds,
+    );
 
     const guard = canAssignRole(
       actor,
       nextRoles.map((r) => r.code),
     );
     if (!guard.allowed) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor,
         action: 'ASSIGN_PROTECTED_ROLE',
         targetType: 'user_profiles',
@@ -1197,17 +1318,16 @@ export function createApp(db: DatabaseSync) {
     }
 
     const now = new Date().toISOString();
-    db.prepare('DELETE FROM user_roles WHERE user_id = ?').run(targetUserId);
+    await dbRun(db, 'DELETE FROM user_roles WHERE user_id = ?', [targetUserId]);
     for (const r of nextRoles) {
-      db.prepare('INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)').run(
-        targetUserId,
-        r.id,
-        actor.id,
-        now,
+      await dbRun(
+        db,
+        'INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)',
+        [targetUserId, r.id, actor.id, now],
       );
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'UPDATE_USER_ROLES',
       targetType: 'user_profiles',
@@ -1221,15 +1341,20 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true, roles: nextRoles });
   });
 
-  app.put('/api/users/:id/projects', requireAuth, (req, res) => {
+  app.put('/api/users/:id/projects', requireAuth, async (req, res) => {
     const targetUserId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'users', action: 'update' },
-        { action: 'ASSIGN_USER_PROJECTS', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
-      )
+        {
+          action: 'ASSIGN_USER_PROJECTS',
+          targetType: 'user_profiles',
+          targetId: targetUserId,
+          targetLabel: targetUserId,
+        },
+      ))
     ) {
       return;
     }
@@ -1241,27 +1366,33 @@ export function createApp(db: DatabaseSync) {
       ? req.body.assignments
       : [];
 
-    const targetUser = db
-      .prepare('SELECT id, full_name, email FROM user_profiles WHERE id = ?')
-      .get(targetUserId) as { id: string; full_name: string; email: string } | undefined;
+    const targetUser = await dbGet<{ id: string; full_name: string; email: string }>(
+      db,
+      'SELECT id, full_name, email FROM user_profiles WHERE id = ?',
+      [targetUserId],
+    );
     if (!targetUser) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
     }
 
-    const prevProjects = db
-      .prepare('SELECT project_id FROM user_projects WHERE user_id = ?')
-      .all(targetUserId) as unknown as Array<{ project_id: string }>;
+    const prevProjects = await dbAll<{ project_id: string }>(
+      db,
+      'SELECT project_id FROM user_projects WHERE user_id = ?',
+      [targetUserId],
+    );
 
     const now = new Date().toISOString();
-    db.prepare('DELETE FROM user_projects WHERE user_id = ?').run(targetUserId);
+    await dbRun(db, 'DELETE FROM user_projects WHERE user_id = ?', [targetUserId]);
     for (const a of assignments) {
-      db.prepare(
+      await dbRun(
+        db,
         'INSERT OR IGNORE INTO user_projects (user_id, project_id, site_role, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(targetUserId, String(a.project_id), String(a.site_role || 'Intervenant'), actor.id, now);
+        [targetUserId, String(a.project_id), String(a.site_role || 'Intervenant'), actor.id, now],
+      );
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'ASSIGN_USER_PROJECTS',
       targetType: 'user_profiles',
@@ -1275,15 +1406,20 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.post('/api/users/:id/status', requireAuth, (req, res) => {
+  app.post('/api/users/:id/status', requireAuth, async (req, res) => {
     const targetUserId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'users', action: 'update' },
-        { action: 'CHANGE_ACCOUNT_STATUS', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
-      )
+        {
+          action: 'CHANGE_ACCOUNT_STATUS',
+          targetType: 'user_profiles',
+          targetId: targetUserId,
+          targetLabel: targetUserId,
+        },
+      ))
     ) {
       return;
     }
@@ -1292,21 +1428,28 @@ export function createApp(db: DatabaseSync) {
     const { status, reason } = req.body ?? {};
     const nextStatus = String(status || '') as AccountStatus;
 
-    const targetUser = db
-      .prepare('SELECT id, full_name, email, status FROM user_profiles WHERE id = ?')
-      .get(targetUserId) as { id: string; full_name: string; email: string; status: AccountStatus } | undefined;
+    const targetUser = await dbGet<{
+      id: string;
+      full_name: string;
+      email: string;
+      status: AccountStatus;
+    }>(db, 'SELECT id, full_name, email, status FROM user_profiles WHERE id = ?', [targetUserId]);
 
     if (!targetUser) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
     }
 
-    const targetRoles = db
-      .prepare('SELECT r.code FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?')
-      .all(targetUserId) as unknown as Array<{ code: string }>;
+    const targetRoles = await dbAll<{ code: string }>(
+      db,
+      'SELECT r.code FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?',
+      [targetUserId],
+    );
 
     if (targetRoles.some((r) => r.code === SUPER_ADMIN_ROLE_CODE)) {
-      res.status(403).json({ error: 'Le compte Super Administrateur ne peut pas être suspendu ou désactivé.' });
+      res
+        .status(403)
+        .json({ error: 'Le compte Super Administrateur ne peut pas être suspendu ou désactivé.' });
       return;
     }
 
@@ -1318,33 +1461,36 @@ export function createApp(db: DatabaseSync) {
     }
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE user_profiles SET status = ?, updated_at = ? WHERE id = ?').run(
+    await dbRun(db, 'UPDATE user_profiles SET status = ?, updated_at = ? WHERE id = ?', [
       nextStatus,
       now,
       targetUserId,
-    );
+    ]);
 
     if (nextStatus === 'suspended' || nextStatus === 'disabled' || nextStatus === 'expired') {
-      db.prepare('UPDATE user_sessions SET is_revoked = 1, revoked_reason = ? WHERE user_id = ? AND is_revoked = 0').run(
-        `Compte passé au statut ${nextStatus}`,
-        targetUserId,
+      await dbRun(
+        db,
+        'UPDATE user_sessions SET is_revoked = 1, revoked_reason = ? WHERE user_id = ? AND is_revoked = 0',
+        [`Compte passé au statut ${nextStatus}`, targetUserId],
       );
     }
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      createId('st'),
-      targetUserId,
-      targetUser.status,
-      nextStatus,
-      String(reason || 'Décision administrative'),
-      actor.id,
-      now,
+      [
+        createId('st'),
+        targetUserId,
+        targetUser.status,
+        nextStatus,
+        String(reason || 'Décision administrative'),
+        actor.id,
+        now,
+      ],
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: nextStatus === 'disabled' ? 'DEACTIVATE_EMPLOYEE_ACCOUNT' : 'CHANGE_ACCOUNT_STATUS',
       targetType: 'user_profiles',
@@ -1359,23 +1505,31 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true, status: nextStatus });
   });
 
-  app.post('/api/users/:id/reset-password', requireAuth, (req, res) => {
+  app.post('/api/users/:id/reset-password', requireAuth, async (req, res) => {
     const targetUserId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'users', action: 'update' },
-        { action: 'TRIGGER_PASSWORD_RESET', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
-      )
+        {
+          action: 'TRIGGER_PASSWORD_RESET',
+          targetType: 'user_profiles',
+          targetId: targetUserId,
+          targetLabel: targetUserId,
+        },
+      ))
     ) {
       return;
     }
 
     const actor = req.authUser!;
-    const targetUser = db
-      .prepare('SELECT id, full_name, email, status FROM user_profiles WHERE id = ?')
-      .get(targetUserId) as { id: string; full_name: string; email: string; status: AccountStatus } | undefined;
+    const targetUser = await dbGet<{
+      id: string;
+      full_name: string;
+      email: string;
+      status: AccountStatus;
+    }>(db, 'SELECT id, full_name, email, status FROM user_profiles WHERE id = ?', [targetUserId]);
 
     if (!targetUser) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
@@ -1390,12 +1544,14 @@ export function createApp(db: DatabaseSync) {
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO invitations (id, user_id, email, token_hash, type, expires_at, created_by, created_at)
        VALUES (?, ?, ?, ?, 'password_reset', ?, ?, ?)`,
-    ).run(createId('inv'), targetUser.id, targetUser.email, hashToken(rawToken), expiresAt, actor.id, now);
+      [createId('inv'), targetUser.id, targetUser.email, hashToken(rawToken), expiresAt, actor.id, now],
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'TRIGGER_PASSWORD_RESET',
       targetType: 'user_profiles',
@@ -1412,25 +1568,32 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.post('/api/users/:id/revoke-sessions', requireAuth, (req, res) => {
+  app.post('/api/users/:id/revoke-sessions', requireAuth, async (req, res) => {
     const targetUserId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'users', action: 'update' },
-        { action: 'REVOKE_USER_SESSIONS', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
-      )
+        {
+          action: 'REVOKE_USER_SESSIONS',
+          targetType: 'user_profiles',
+          targetId: targetUserId,
+          targetLabel: targetUserId,
+        },
+      ))
     ) {
       return;
     }
 
     const actor = req.authUser!;
-    db.prepare(
+    await dbRun(
+      db,
       "UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'Révocation forcée par Super Administrateur' WHERE user_id = ? AND is_revoked = 0",
-    ).run(targetUserId);
+      [targetUserId],
+    );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'ADMIN_REVOKE_SESSIONS',
       targetType: 'user_profiles',
@@ -1442,38 +1605,42 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.get('/api/roles', requireAuth, (req, res) => {
+  app.get('/api/roles', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'roles', action: 'admin' },
         { action: 'LIST_ROLES', targetType: 'roles', targetLabel: 'Catalogue des rôles' },
-      )
+      ))
     ) {
       return;
     }
 
-    const roles = db.prepare('SELECT * FROM roles ORDER BY is_system DESC, created_at ASC').all() as unknown as Array<
-      Record<string, unknown>
-    >;
-    const enriched = roles.map((r) => {
-      const perms = db
-        .prepare(
+    const roles = await dbAll<Record<string, unknown>>(
+      db,
+      'SELECT * FROM roles ORDER BY is_system DESC, created_at ASC',
+    );
+    const enriched = await Promise.all(
+      roles.map(async (r) => {
+        const perms = await dbAll<Record<string, unknown>>(
+          db,
           `SELECT p.* FROM permissions p INNER JOIN role_permissions rp ON rp.permission_id = p.id WHERE rp.role_id = ?`,
-        )
-        .all(String(r.id)) as unknown as Array<Record<string, unknown>>;
-      return {
-        ...r,
-        is_system: Boolean(r.is_system),
-        is_assignable: Boolean(r.is_assignable),
-        permissions: perms.map((p) => ({ ...p, requires_approval: Boolean(p.requires_approval) })),
-      };
-    });
+          [String(r.id)],
+        );
+        return {
+          ...r,
+          is_system: Boolean(r.is_system),
+          is_assignable: Boolean(r.is_assignable),
+          permissions: perms.map((p) => ({ ...p, requires_approval: Boolean(p.requires_approval) })),
+        };
+      }),
+    );
 
-    const permissions = db.prepare('SELECT * FROM permissions ORDER BY module ASC, action ASC').all() as unknown as Array<
-      Record<string, unknown>
-    >;
+    const permissions = await dbAll<Record<string, unknown>>(
+      db,
+      'SELECT * FROM permissions ORDER BY module ASC, action ASC',
+    );
 
     res.json({
       roles: enriched,
@@ -1481,14 +1648,18 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.post('/api/roles', requireAuth, (req, res) => {
+  app.post('/api/roles', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'roles', action: 'admin' },
-        { action: 'CREATE_CUSTOM_ROLE', targetType: 'roles', targetLabel: String(req.body?.name || 'Nouveau rôle') },
-      )
+        {
+          action: 'CREATE_CUSTOM_ROLE',
+          targetType: 'roles',
+          targetLabel: String(req.body?.name || 'Nouveau rôle'),
+        },
+      ))
     ) {
       return;
     }
@@ -1519,7 +1690,11 @@ export function createApp(db: DatabaseSync) {
       return;
     }
 
-    const existing = db.prepare('SELECT id FROM roles WHERE code = ? OR LOWER(name) = LOWER(?)').get(code, cleanName);
+    const existing = await dbGet(
+      db,
+      'SELECT id FROM roles WHERE code = ? OR LOWER(name) = LOWER(?)',
+      [code, cleanName],
+    );
     if (existing) {
       res.status(409).json({ error: 'Un rôle avec ce nom ou code existe déjà.' });
       return;
@@ -1528,16 +1703,21 @@ export function createApp(db: DatabaseSync) {
     const roleId = createId('role');
     const now = new Date().toISOString();
 
-    db.prepare(
+    await dbRun(
+      db,
       'INSERT INTO roles (id, code, name, description, is_system, is_assignable, created_at) VALUES (?, ?, ?, ?, 0, 1, ?)',
-    ).run(roleId, code || roleId, cleanName, String(description || '').trim(), now);
+      [roleId, code || roleId, cleanName, String(description || '').trim(), now],
+    );
 
-    const insertRP = db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)');
     for (const pid of permIds) {
-      insertRP.run(roleId, pid);
+      await dbRun(
+        db,
+        'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
+        [roleId, pid],
+      );
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'CREATE_CUSTOM_ROLE',
       targetType: 'roles',
@@ -1550,23 +1730,30 @@ export function createApp(db: DatabaseSync) {
     res.status(201).json({ role_id: roleId, name: cleanName, code });
   });
 
-  app.put('/api/roles/:id', requireAuth, (req, res) => {
+  app.put('/api/roles/:id', requireAuth, async (req, res) => {
     const roleId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'roles', action: 'admin' },
-        { action: 'UPDATE_ROLE_PERMISSIONS', targetType: 'roles', targetId: roleId, targetLabel: roleId },
-      )
+        {
+          action: 'UPDATE_ROLE_PERMISSIONS',
+          targetType: 'roles',
+          targetId: roleId,
+          targetLabel: roleId,
+        },
+      ))
     ) {
       return;
     }
 
     const actor = req.authUser!;
-    const roleRow = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
-      | { id: string; code: string; name: string }
-      | undefined;
+    const roleRow = await dbGet<{ id: string; code: string; name: string }>(
+      db,
+      'SELECT * FROM roles WHERE id = ?',
+      [roleId],
+    );
 
     if (!roleRow) {
       res.status(404).json({ error: 'Rôle introuvable.' });
@@ -1579,24 +1766,29 @@ export function createApp(db: DatabaseSync) {
 
     const { name, description, permission_ids } = req.body ?? {};
     const permIds: string[] = Array.isArray(permission_ids) ? permission_ids.map(String) : [];
-    const prevPerms = db
-      .prepare('SELECT permission_id FROM role_permissions WHERE role_id = ?')
-      .all(roleId) as unknown as Array<{ permission_id: string }>;
+    const prevPerms = await dbAll<{ permission_id: string }>(
+      db,
+      'SELECT permission_id FROM role_permissions WHERE role_id = ?',
+      [roleId],
+    );
 
     if (name && String(name).trim().length >= 2) {
-      db.prepare('UPDATE roles SET name = ?, description = ? WHERE id = ?').run(
+      await dbRun(db, 'UPDATE roles SET name = ?, description = ? WHERE id = ?', [
         String(name).trim(),
         String(description ?? '').trim(),
         roleId,
+      ]);
+    }
+    await dbRun(db, 'DELETE FROM role_permissions WHERE role_id = ?', [roleId]);
+    for (const pid of permIds) {
+      await dbRun(
+        db,
+        'INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
+        [roleId, pid],
       );
     }
-    db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
-    const insertRP = db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)');
-    for (const pid of permIds) {
-      insertRP.run(roleId, pid);
-    }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'UPDATE_ROLE_PERMISSIONS',
       targetType: 'roles',
@@ -1611,48 +1803,59 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.get('/api/audit-logs', requireAuth, (req, res) => {
+  app.get('/api/audit-logs', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'audit', action: 'read' },
-        { action: 'READ_AUDIT_LOGS', targetType: 'audit_logs', targetLabel: 'Journal d\'audit' },
-      )
+        { action: 'READ_AUDIT_LOGS', targetType: 'audit_logs', targetLabel: "Journal d'audit" },
+      ))
     ) {
       return;
     }
-    const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 150').all();
+    const logs = await dbAll(db, 'SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 150');
     res.json({ logs });
   });
 
-  app.get('/api/login-history', requireAuth, (req, res) => {
+  app.get('/api/login-history', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'users', action: 'read' },
-        { action: 'READ_GLOBAL_LOGIN_HISTORY', targetType: 'login_history', targetLabel: 'Historique des connexions' },
-      )
+        {
+          action: 'READ_GLOBAL_LOGIN_HISTORY',
+          targetType: 'login_history',
+          targetLabel: 'Historique des connexions',
+        },
+      ))
     ) {
       return;
     }
-    const history = db.prepare('SELECT * FROM login_history ORDER BY created_at DESC LIMIT 100').all();
+    const history = await dbAll(
+      db,
+      'SELECT * FROM login_history ORDER BY created_at DESC LIMIT 100',
+    );
     res.json({ history });
   });
 
-  app.get('/api/security-settings', requireAuth, (req, res) => {
+  app.get('/api/security-settings', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'security_settings', action: 'admin' },
-        { action: 'READ_SECURITY_SETTINGS', targetType: 'security_settings', targetLabel: 'Paramètres de sécurité' },
-      )
+        {
+          action: 'READ_SECURITY_SETTINGS',
+          targetType: 'security_settings',
+          targetLabel: 'Paramètres de sécurité',
+        },
+      ))
     ) {
       return;
     }
-    const sec = getSecuritySettingsRow(db);
+    const sec = await getSecuritySettingsRow(db);
     res.json({
       settings: {
         ...sec,
@@ -1662,20 +1865,24 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.put('/api/security-settings', requireAuth, (req, res) => {
+  app.put('/api/security-settings', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'security_settings', action: 'admin' },
-        { action: 'UPDATE_SECURITY_SETTINGS', targetType: 'security_settings', targetLabel: 'Paramètres de sécurité' },
-      )
+        {
+          action: 'UPDATE_SECURITY_SETTINGS',
+          targetType: 'security_settings',
+          targetLabel: 'Paramètres de sécurité',
+        },
+      ))
     ) {
       return;
     }
 
     const actor = req.authUser!;
-    const prev = getSecuritySettingsRow(db);
+    const prev = await getSecuritySettingsRow(db);
     const {
       require_mfa_admins,
       require_mfa_all,
@@ -1685,28 +1892,39 @@ export function createApp(db: DatabaseSync) {
       offline_sync_retention_days,
     } = req.body ?? {};
 
-    const nextMinPwd = Math.max(8, Math.min(32, Number(min_password_length ?? prev.min_password_length)));
-    const nextTimeout = Math.max(15, Math.min(1440, Number(session_timeout_minutes ?? prev.session_timeout_minutes)));
+    const nextMinPwd = Math.max(
+      8,
+      Math.min(32, Number(min_password_length ?? prev.min_password_length)),
+    );
+    const nextTimeout = Math.max(
+      15,
+      Math.min(1440, Number(session_timeout_minutes ?? prev.session_timeout_minutes)),
+    );
     const nextMaxFail = Math.max(3, Math.min(20, Number(max_failed_logins ?? prev.max_failed_logins)));
-    const nextRetention = Math.max(7, Math.min(365, Number(offline_sync_retention_days ?? prev.offline_sync_retention_days)));
+    const nextRetention = Math.max(
+      7,
+      Math.min(365, Number(offline_sync_retention_days ?? prev.offline_sync_retention_days)),
+    );
     const now = new Date().toISOString();
 
-    db.prepare(
+    await dbRun(
+      db,
       `UPDATE security_settings
        SET require_mfa_admins = ?, require_mfa_all = ?, min_password_length = ?, session_timeout_minutes = ?, max_failed_logins = ?, offline_sync_retention_days = ?, updated_by = ?, updated_at = ?
        WHERE id = 'default'`,
-    ).run(
-      require_mfa_admins ? 1 : 0,
-      require_mfa_all ? 1 : 0,
-      nextMinPwd,
-      nextTimeout,
-      nextMaxFail,
-      nextRetention,
-      actor.full_name,
-      now,
+      [
+        require_mfa_admins ? 1 : 0,
+        require_mfa_all ? 1 : 0,
+        nextMinPwd,
+        nextTimeout,
+        nextMaxFail,
+        nextRetention,
+        actor.full_name,
+        now,
+      ],
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor,
       action: 'UPDATE_SECURITY_SETTINGS',
       targetType: 'security_settings',
@@ -1730,11 +1948,11 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 5. CHANTIERS & PROJETS (Niveau 2 & Niveau 3 Périmètre)
   // =========================================================================
-  app.get('/api/projects', requireAuth, (req, res) => {
+  app.get('/api/projects', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const evalRes = evaluateAccess(evalUser, { module: 'projects', action: 'read' });
     if (!evalRes.allowed) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor: req.authUser!,
         previewInfo: req.previewInfo ?? null,
         action: 'READ_PROJECTS',
@@ -1749,9 +1967,10 @@ export function createApp(db: DatabaseSync) {
 
     let projects: Array<Record<string, unknown>>;
     if (evalRes.matchedScope === 'all') {
-      projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all() as unknown as Array<
-        Record<string, unknown>
-      >;
+      projects = await dbAll<Record<string, unknown>>(
+        db,
+        'SELECT * FROM projects ORDER BY created_at ASC',
+      );
     } else {
       const assigned = evalUser.assigned_project_ids;
       if (assigned.length === 0) {
@@ -1759,40 +1978,49 @@ export function createApp(db: DatabaseSync) {
         return;
       }
       const ph = assigned.map(() => '?').join(',');
-      projects = db
-        .prepare(`SELECT * FROM projects WHERE id IN (${ph}) ORDER BY created_at ASC`)
-        .all(...assigned) as unknown as Array<Record<string, unknown>>;
+      projects = await dbAll<Record<string, unknown>>(
+        db,
+        `SELECT * FROM projects WHERE id IN (${ph}) ORDER BY created_at ASC`,
+        assigned,
+      );
     }
 
-    const enriched = projects.map((p) => {
-      const members = db
-        .prepare(
+    const enriched = await Promise.all(
+      projects.map(async (p) => {
+        const members = await dbAll(
+          db,
           `SELECT up.user_id, u.full_name, up.site_role, u.status
            FROM user_projects up
            INNER JOIN user_profiles u ON u.id = up.user_id
            WHERE up.project_id = ?`,
-        )
-        .all(String(p.id));
-      return { ...p, assigned_members: members };
-    });
+          [String(p.id)],
+        );
+        return { ...p, assigned_members: members };
+      }),
+    );
 
     res.json({ projects: enriched, scope: evalRes.matchedScope });
   });
 
-  app.get('/api/projects/:id', requireAuth, (req, res) => {
+  app.get('/api/projects/:id', requireAuth, async (req, res) => {
     const projectId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'projects', action: 'read', projectId },
-        { action: 'ACCESS_PROJECT_DETAIL', targetType: 'projects', targetId: projectId, targetLabel: projectId },
-      )
+        {
+          action: 'ACCESS_PROJECT_DETAIL',
+          targetType: 'projects',
+          targetId: projectId,
+          targetLabel: projectId,
+        },
+      ))
     ) {
       return;
     }
 
-    const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId);
+    const project = await dbGet(db, 'SELECT * FROM projects WHERE id = ?', [projectId]);
     if (!project) {
       res.status(404).json({ error: 'Chantier introuvable.' });
       return;
@@ -1800,14 +2028,18 @@ export function createApp(db: DatabaseSync) {
     res.json({ project });
   });
 
-  app.post('/api/projects', requireAuth, (req, res) => {
+  app.post('/api/projects', requireAuth, async (req, res) => {
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'projects', action: 'create' },
-        { action: 'CREATE_PROJECT', targetType: 'projects', targetLabel: String(req.body?.name || 'Nouveau chantier') },
-      )
+        {
+          action: 'CREATE_PROJECT',
+          targetType: 'projects',
+          targetLabel: String(req.body?.name || 'Nouveau chantier'),
+        },
+      ))
     ) {
       return;
     }
@@ -1819,21 +2051,23 @@ export function createApp(db: DatabaseSync) {
     }
     const id = createId('proj');
     const now = new Date().toISOString();
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO projects (id, code, name, client_name, location, image_url, budget_xaf, spent_xaf, progress_pct, status, start_date, created_at)
        VALUES (?, ?, ?, ?, ?, '', ?, 0, 0, 'active', ?, ?)`,
-    ).run(
-      id,
-      String(code).trim().toUpperCase(),
-      String(name).trim(),
-      String(client_name).trim(),
-      String(location).trim(),
-      Math.max(0, Number(budget_xaf || 0)),
-      String(start_date || now.slice(0, 10)),
-      now,
+      [
+        id,
+        String(code).trim().toUpperCase(),
+        String(name).trim(),
+        String(client_name).trim(),
+        String(location).trim(),
+        Math.max(0, Number(budget_xaf || 0)),
+        String(start_date || now.slice(0, 10)),
+        now,
+      ],
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: 'CREATE_PROJECT',
@@ -1849,7 +2083,7 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 6. RAPPORTS JOURNALIERS & SYNCHRONISATION HORS CONNEXION
   // =========================================================================
-  app.get('/api/daily-reports', requireAuth, (req, res) => {
+  app.get('/api/daily-reports', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const projectIdFilter = req.query.project_id ? String(req.query.project_id) : undefined;
     const evalRes = evaluateAccess(evalUser, {
@@ -1858,7 +2092,7 @@ export function createApp(db: DatabaseSync) {
       projectId: projectIdFilter,
     });
     if (!evalRes.allowed) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor: req.authUser!,
         previewInfo: req.previewInfo ?? null,
         action: 'READ_DAILY_REPORTS',
@@ -1875,31 +2109,30 @@ export function createApp(db: DatabaseSync) {
     let rows: Array<Record<string, unknown>> = [];
     if (evalRes.matchedScope === 'all') {
       rows = projectIdFilter
-        ? (db
-            .prepare(
-              `SELECT r.*, p.name as project_name, p.code as project_code
-               FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
-               WHERE r.project_id = ? ORDER BY r.report_date DESC, r.created_at DESC`,
-            )
-            .all(projectIdFilter) as unknown as Array<Record<string, unknown>>)
-        : (db
-            .prepare(
-              `SELECT r.*, p.name as project_name, p.code as project_code
-               FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
-               ORDER BY r.report_date DESC, r.created_at DESC`,
-            )
-            .all() as unknown as Array<Record<string, unknown>>);
+        ? await dbAll<Record<string, unknown>>(
+            db,
+            `SELECT r.*, p.name as project_name, p.code as project_code
+             FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
+             WHERE r.project_id = ? ORDER BY r.report_date DESC, r.created_at DESC`,
+            [projectIdFilter],
+          )
+        : await dbAll<Record<string, unknown>>(
+            db,
+            `SELECT r.*, p.name as project_name, p.code as project_code
+             FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
+             ORDER BY r.report_date DESC, r.created_at DESC`,
+          );
     } else {
       const assigned = evalUser.assigned_project_ids;
       if (assigned.length > 0) {
         const ph = assigned.map(() => '?').join(',');
-        rows = db
-          .prepare(
-            `SELECT r.*, p.name as project_name, p.code as project_code
-             FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
-             WHERE r.project_id IN (${ph}) ORDER BY r.report_date DESC, r.created_at DESC`,
-          )
-          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+        rows = await dbAll<Record<string, unknown>>(
+          db,
+          `SELECT r.*, p.name as project_name, p.code as project_code
+           FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
+           WHERE r.project_id IN (${ph}) ORDER BY r.report_date DESC, r.created_at DESC`,
+          assigned,
+        );
       }
     }
 
@@ -1908,7 +2141,7 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.post('/api/daily-reports', requireAuth, (req, res) => {
+  app.post('/api/daily-reports', requireAuth, async (req, res) => {
     const { project_id, report_date, weather, workers_count, summary, issues, progress_delta } =
       req.body ?? {};
     const projectId = String(project_id || '');
@@ -1918,12 +2151,17 @@ export function createApp(db: DatabaseSync) {
     }
 
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'daily_reports', action: 'create', projectId },
-        { action: 'CREATE_DAILY_REPORT', targetType: 'projects', targetId: projectId, targetLabel: `Rapport chantier ${projectId}` },
-      )
+        {
+          action: 'CREATE_DAILY_REPORT',
+          targetType: 'projects',
+          targetId: projectId,
+          targetLabel: `Rapport chantier ${projectId}`,
+        },
+      ))
     ) {
       return;
     }
@@ -1932,31 +2170,33 @@ export function createApp(db: DatabaseSync) {
     const id = createId('rep');
     const now = new Date().toISOString();
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO daily_reports (id, project_id, author_id, author_name, report_date, weather, workers_count, summary, issues, progress_delta, synced_from_offline, status, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'submitted', ?)`,
-    ).run(
-      id,
-      projectId,
-      user.id,
-      user.full_name,
-      String(report_date || now.slice(0, 10)),
-      String(weather || 'Ensoleillé'),
-      Math.max(0, Number(workers_count || 0)),
-      String(summary).trim(),
-      String(issues || '').trim(),
-      Math.max(0, Math.min(25, Number(progress_delta || 0))),
-      now,
+      [
+        id,
+        projectId,
+        user.id,
+        user.full_name,
+        String(report_date || now.slice(0, 10)),
+        String(weather || 'Ensoleillé'),
+        Math.max(0, Number(workers_count || 0)),
+        String(summary).trim(),
+        String(issues || '').trim(),
+        Math.max(0, Math.min(25, Number(progress_delta || 0))),
+        now,
+      ],
     );
 
     if (Number(progress_delta || 0) > 0) {
-      db.prepare('UPDATE projects SET progress_pct = MIN(100, progress_pct + ?) WHERE id = ?').run(
+      await dbRun(db, 'UPDATE projects SET progress_pct = MIN(100, progress_pct + ?) WHERE id = ?', [
         Math.min(25, Number(progress_delta)),
         projectId,
-      );
+      ]);
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: user,
       previewInfo: req.previewInfo ?? null,
       action: 'CREATE_DAILY_REPORT',
@@ -1969,7 +2209,7 @@ export function createApp(db: DatabaseSync) {
     res.status(201).json({ id });
   });
 
-  app.post('/api/daily-reports/sync', requireAuth, (req, res) => {
+  app.post('/api/daily-reports/sync', requireAuth, async (req, res) => {
     const items = Array.isArray(req.body?.reports) ? req.body.reports : [];
     const user = req.authUser!;
     const evalUser = req.effectiveUser ?? user;
@@ -1980,10 +2220,14 @@ export function createApp(db: DatabaseSync) {
     for (const item of items) {
       const clientId = String(item.client_offline_id || '');
       const projectId = String(item.project_id || '');
-      const evalRes = evaluateAccess(evalUser, { module: 'daily_reports', action: 'create', projectId });
+      const evalRes = evaluateAccess(evalUser, {
+        module: 'daily_reports',
+        action: 'create',
+        projectId,
+      });
       if (!evalRes.allowed) {
         rejected.push({ client_offline_id: clientId, reason: evalRes.reason ?? 'Accès refusé' });
-        writeAuditLog(db, {
+        await writeAuditLog(db, {
           actor: user,
           previewInfo: req.previewInfo ?? null,
           action: 'SYNC_OFFLINE_REPORT',
@@ -1997,7 +2241,7 @@ export function createApp(db: DatabaseSync) {
       }
 
       const dup = clientId
-        ? db.prepare('SELECT id FROM daily_reports WHERE client_offline_id = ?').get(clientId)
+        ? await dbGet(db, 'SELECT id FROM daily_reports WHERE client_offline_id = ?', [clientId])
         : null;
       if (dup) {
         syncedIds.push(clientId);
@@ -2005,28 +2249,30 @@ export function createApp(db: DatabaseSync) {
       }
 
       const id = createId('rep');
-      db.prepare(
+      await dbRun(
+        db,
         `INSERT INTO daily_reports (id, project_id, author_id, author_name, report_date, weather, workers_count, summary, issues, progress_delta, client_offline_id, synced_from_offline, status, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'submitted', ?)`,
-      ).run(
-        id,
-        projectId,
-        user.id,
-        user.full_name,
-        String(item.report_date || now.slice(0, 10)),
-        String(item.weather || 'Ensoleillé'),
-        Math.max(0, Number(item.workers_count || 0)),
-        String(item.summary || '').trim(),
-        String(item.issues || '').trim(),
-        Math.max(0, Math.min(25, Number(item.progress_delta || 0))),
-        clientId || null,
-        now,
+        [
+          id,
+          projectId,
+          user.id,
+          user.full_name,
+          String(item.report_date || now.slice(0, 10)),
+          String(item.weather || 'Ensoleillé'),
+          Math.max(0, Number(item.workers_count || 0)),
+          String(item.summary || '').trim(),
+          String(item.issues || '').trim(),
+          Math.max(0, Math.min(25, Number(item.progress_delta || 0))),
+          clientId || null,
+          now,
+        ],
       );
       syncedIds.push(clientId);
     }
 
     if (syncedIds.length > 0) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor: user,
         previewInfo: req.previewInfo ?? null,
         action: 'SYNC_OFFLINE_REPORTS',
@@ -2039,20 +2285,25 @@ export function createApp(db: DatabaseSync) {
     res.json({ synced_ids: syncedIds, rejected });
   });
 
-  app.post('/api/daily-reports/:id/validate', requireAuth, (req, res) => {
+  app.post('/api/daily-reports/:id/validate', requireAuth, async (req, res) => {
     const reportId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'daily_reports', action: 'approve' },
-        { action: 'VALIDATE_DAILY_REPORT', targetType: 'daily_reports', targetId: reportId, targetLabel: reportId },
-      )
+        {
+          action: 'VALIDATE_DAILY_REPORT',
+          targetType: 'daily_reports',
+          targetId: reportId,
+          targetLabel: reportId,
+        },
+      ))
     ) {
       return;
     }
-    db.prepare("UPDATE daily_reports SET status = 'validated' WHERE id = ?").run(reportId);
-    writeAuditLog(db, {
+    await dbRun(db, "UPDATE daily_reports SET status = 'validated' WHERE id = ?", [reportId]);
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: 'VALIDATE_DAILY_REPORT',
@@ -2067,7 +2318,7 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 7. PLANS ÉLECTRIQUES & DOCUMENTS TECHNIQUES
   // =========================================================================
-  app.get('/api/plans', requireAuth, (req, res) => {
+  app.get('/api/plans', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const evalRes = evaluateAccess(evalUser, { module: 'plans', action: 'read' });
     if (!evalRes.allowed) {
@@ -2077,26 +2328,25 @@ export function createApp(db: DatabaseSync) {
 
     let plans: Array<Record<string, unknown>> = [];
     if (evalRes.matchedScope === 'all') {
-      plans = db
-        .prepare(
-          `SELECT tp.*, p.name as project_name FROM technical_plans tp INNER JOIN projects p ON p.id = tp.project_id ORDER BY tp.updated_at DESC`,
-        )
-        .all() as unknown as Array<Record<string, unknown>>;
+      plans = await dbAll<Record<string, unknown>>(
+        db,
+        `SELECT tp.*, p.name as project_name FROM technical_plans tp INNER JOIN projects p ON p.id = tp.project_id ORDER BY tp.updated_at DESC`,
+      );
     } else {
       const assigned = evalUser.assigned_project_ids;
       if (assigned.length > 0) {
         const ph = assigned.map(() => '?').join(',');
-        plans = db
-          .prepare(
-            `SELECT tp.*, p.name as project_name FROM technical_plans tp INNER JOIN projects p ON p.id = tp.project_id WHERE tp.project_id IN (${ph}) ORDER BY tp.updated_at DESC`,
-          )
-          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+        plans = await dbAll<Record<string, unknown>>(
+          db,
+          `SELECT tp.*, p.name as project_name FROM technical_plans tp INNER JOIN projects p ON p.id = tp.project_id WHERE tp.project_id IN (${ph}) ORDER BY tp.updated_at DESC`,
+          assigned,
+        );
       }
     }
     res.json({ plans });
   });
 
-  app.post('/api/plans', requireAuth, (req, res) => {
+  app.post('/api/plans', requireAuth, async (req, res) => {
     const { project_id, title, reference_code, version, category } = req.body ?? {};
     const projectId = String(project_id || '');
     if (!projectId || !title || !reference_code) {
@@ -2104,33 +2354,40 @@ export function createApp(db: DatabaseSync) {
       return;
     }
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'plans', action: 'create', projectId },
-        { action: 'CREATE_TECHNICAL_PLAN', targetType: 'technical_plans', targetId: projectId, targetLabel: String(title) },
-      )
+        {
+          action: 'CREATE_TECHNICAL_PLAN',
+          targetType: 'technical_plans',
+          targetId: projectId,
+          targetLabel: String(title),
+        },
+      ))
     ) {
       return;
     }
     const id = createId('pln');
     const now = new Date().toISOString();
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO technical_plans (id, project_id, title, reference_code, version, category, status, author_id, author_name, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
-    ).run(
-      id,
-      projectId,
-      String(title).trim(),
-      String(reference_code).trim().toUpperCase(),
-      String(version || 'v1.0'),
-      String(category || 'Schéma Électrique'),
-      req.authUser!.id,
-      req.authUser!.full_name,
-      now,
-      now,
+      [
+        id,
+        projectId,
+        String(title).trim(),
+        String(reference_code).trim().toUpperCase(),
+        String(version || 'v1.0'),
+        String(category || 'Schéma Électrique'),
+        req.authUser!.id,
+        req.authUser!.full_name,
+        now,
+        now,
+      ],
     );
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       action: 'CREATE_TECHNICAL_PLAN',
       targetType: 'technical_plans',
@@ -2141,31 +2398,38 @@ export function createApp(db: DatabaseSync) {
     res.status(201).json({ id });
   });
 
-  app.post('/api/plans/:id/publish', requireAuth, (req, res) => {
+  app.post('/api/plans/:id/publish', requireAuth, async (req, res) => {
     const planId = String(req.params.id);
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'plans', action: 'approve' },
-        { action: 'PUBLISH_TECHNICAL_PLAN', targetType: 'technical_plans', targetId: planId, targetLabel: planId },
-      )
+        {
+          action: 'PUBLISH_TECHNICAL_PLAN',
+          targetType: 'technical_plans',
+          targetId: planId,
+          targetLabel: planId,
+        },
+      ))
     ) {
       return;
     }
-    const plan = db.prepare('SELECT id, title, reference_code FROM technical_plans WHERE id = ?').get(planId) as
-      | { id: string; title: string; reference_code: string }
-      | undefined;
+    const plan = await dbGet<{ id: string; title: string; reference_code: string }>(
+      db,
+      'SELECT id, title, reference_code FROM technical_plans WHERE id = ?',
+      [planId],
+    );
     if (!plan) {
       res.status(404).json({ error: 'Plan introuvable.' });
       return;
     }
-    db.prepare("UPDATE technical_plans SET status = 'published', approved_by = ?, updated_at = ? WHERE id = ?").run(
-      req.authUser!.full_name,
-      new Date().toISOString(),
-      planId,
+    await dbRun(
+      db,
+      "UPDATE technical_plans SET status = 'published', approved_by = ?, updated_at = ? WHERE id = ?",
+      [req.authUser!.full_name, new Date().toISOString(), planId],
     );
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: 'PUBLISH_TECHNICAL_PLAN',
@@ -2180,7 +2444,7 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 7B. MATRICE DES DOCUMENTS SOCIÉTÉ (Unifilaire, Bilan, Check-List, PV, DOE)
   // =========================================================================
-  app.get('/api/documents', requireAuth, (req, res) => {
+  app.get('/api/documents', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const projectIdFilter = req.query.project_id ? String(req.query.project_id) : undefined;
     const evalRes = evaluateAccess(evalUser, {
@@ -2199,19 +2463,21 @@ export function createApp(db: DatabaseSync) {
 
     if (evalRes.matchedScope === 'all') {
       rows = projectIdFilter
-        ? (db
-            .prepare(`${baseSelect} WHERE d.project_id = ? ORDER BY d.updated_at DESC`)
-            .all(projectIdFilter) as unknown as Array<Record<string, unknown>>)
-        : (db
-            .prepare(`${baseSelect} ORDER BY d.updated_at DESC`)
-            .all() as unknown as Array<Record<string, unknown>>);
+        ? await dbAll<Record<string, unknown>>(
+            db,
+            `${baseSelect} WHERE d.project_id = ? ORDER BY d.updated_at DESC`,
+            [projectIdFilter],
+          )
+        : await dbAll<Record<string, unknown>>(db, `${baseSelect} ORDER BY d.updated_at DESC`);
     } else {
       const assigned = evalUser.assigned_project_ids;
       if (assigned.length > 0) {
         const ph = assigned.map(() => '?').join(',');
-        rows = db
-          .prepare(`${baseSelect} WHERE d.project_id IN (${ph}) ORDER BY d.updated_at DESC`)
-          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+        rows = await dbAll<Record<string, unknown>>(
+          db,
+          `${baseSelect} WHERE d.project_id IN (${ph}) ORDER BY d.updated_at DESC`,
+          assigned,
+        );
       }
     }
 
@@ -2232,18 +2498,21 @@ export function createApp(db: DatabaseSync) {
     res.json({ documents });
   });
 
-  app.post('/api/documents', requireAuth, (req, res) => {
-    const { project_id, doc_type, reference_code, title, version, payload, submit_now } = req.body ?? {};
+  app.post('/api/documents', requireAuth, async (req, res) => {
+    const { project_id, doc_type, reference_code, title, version, payload, submit_now } =
+      req.body ?? {};
     const projectId = String(project_id || '').trim();
     const docTypeRaw = String(doc_type || '').trim();
 
     if (!projectId || !isValidCompanyDocType(docTypeRaw) || !title || !reference_code) {
-      res.status(400).json({ error: 'Chantier, type de document valide, référence et titre requis.' });
+      res
+        .status(400)
+        .json({ error: 'Chantier, type de document valide, référence et titre requis.' });
       return;
     }
 
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'documents', action: 'create', projectId },
@@ -2253,7 +2522,7 @@ export function createApp(db: DatabaseSync) {
           targetId: projectId,
           targetLabel: `${reference_code} — ${title}`,
         },
-      )
+      ))
     ) {
       return;
     }
@@ -2263,7 +2532,7 @@ export function createApp(db: DatabaseSync) {
     if (!canRoleAuthorDocType(roleCodes, evalUser.is_super_admin, docTypeRaw)) {
       const def = DOC_MATRIX_BY_TYPE[docTypeRaw];
       const reason = `Matrice GFN : ce document (${def.title}) doit être rédigé par ${def.primary_author_label}.`;
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor: req.authUser!,
         previewInfo: req.previewInfo ?? null,
         action: 'CREATE_SITE_DOCUMENT',
@@ -2284,29 +2553,31 @@ export function createApp(db: DatabaseSync) {
     const safePayload = payload && typeof payload === 'object' ? payload : {};
     const authorRoleName = evalUser.roles.map((r) => r.name).join(', ') || def.primary_author_label;
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO site_documents (
         id, project_id, doc_type, reference_code, title, domain, version, payload_json,
         status, author_id, author_name, author_role_name, synced_from_offline, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-    ).run(
-      id,
-      projectId,
-      docTypeRaw,
-      String(reference_code).trim().toUpperCase(),
-      String(title).trim(),
-      def.domain,
-      String(version || 'v1.0').trim(),
-      JSON.stringify(safePayload),
-      status,
-      req.authUser!.id,
-      req.authUser!.full_name,
-      authorRoleName,
-      now,
-      now,
+      [
+        id,
+        projectId,
+        docTypeRaw,
+        String(reference_code).trim().toUpperCase(),
+        String(title).trim(),
+        def.domain,
+        String(version || 'v1.0').trim(),
+        JSON.stringify(safePayload),
+        status,
+        req.authUser!.id,
+        req.authUser!.full_name,
+        authorRoleName,
+        now,
+        now,
+      ],
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: 'CREATE_SITE_DOCUMENT',
@@ -2320,7 +2591,7 @@ export function createApp(db: DatabaseSync) {
     res.status(201).json({ id, status });
   });
 
-  app.post('/api/documents/sync', requireAuth, (req, res) => {
+  app.post('/api/documents/sync', requireAuth, async (req, res) => {
     const items = Array.isArray(req.body?.documents) ? req.body.documents : [];
     const user = req.authUser!;
     const evalUser = req.effectiveUser ?? user;
@@ -2342,7 +2613,7 @@ export function createApp(db: DatabaseSync) {
       const evalRes = evaluateAccess(evalUser, { module: 'documents', action: 'create', projectId });
       if (!evalRes.allowed) {
         rejected.push({ client_offline_id: clientId, reason: evalRes.reason ?? 'Accès refusé' });
-        writeAuditLog(db, {
+        await writeAuditLog(db, {
           actor: user,
           previewInfo: req.previewInfo ?? null,
           action: 'SYNC_OFFLINE_DOCUMENT',
@@ -2362,7 +2633,7 @@ export function createApp(db: DatabaseSync) {
       }
 
       const dup = clientId
-        ? db.prepare('SELECT id FROM site_documents WHERE client_offline_id = ?').get(clientId)
+        ? await dbGet(db, 'SELECT id FROM site_documents WHERE client_offline_id = ?', [clientId])
         : null;
       if (dup) {
         syncedIds.push(clientId);
@@ -2372,32 +2643,34 @@ export function createApp(db: DatabaseSync) {
       const def = DOC_MATRIX_BY_TYPE[docTypeRaw];
       const id = createId('doc');
       const safePayload = item.payload && typeof item.payload === 'object' ? item.payload : {};
-      db.prepare(
+      await dbRun(
+        db,
         `INSERT INTO site_documents (
           id, project_id, doc_type, reference_code, title, domain, version, payload_json,
           status, author_id, author_name, author_role_name, client_offline_id, synced_from_offline, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, 1, ?, ?)`,
-      ).run(
-        id,
-        projectId,
-        docTypeRaw,
-        String(item.reference_code || `${def.default_prefix}-OFF`).trim().toUpperCase(),
-        String(item.title || def.title).trim(),
-        def.domain,
-        String(item.version || 'v1.0'),
-        JSON.stringify(safePayload),
-        user.id,
-        user.full_name,
-        evalUser.roles.map((r) => r.name).join(', ') || def.primary_author_label,
-        clientId || null,
-        now,
-        now,
+        [
+          id,
+          projectId,
+          docTypeRaw,
+          String(item.reference_code || `${def.default_prefix}-OFF`).trim().toUpperCase(),
+          String(item.title || def.title).trim(),
+          def.domain,
+          String(item.version || 'v1.0'),
+          JSON.stringify(safePayload),
+          user.id,
+          user.full_name,
+          evalUser.roles.map((r) => r.name).join(', ') || def.primary_author_label,
+          clientId || null,
+          now,
+          now,
+        ],
       );
       syncedIds.push(clientId);
     }
 
     if (syncedIds.length > 0) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor: user,
         previewInfo: req.previewInfo ?? null,
         action: 'SYNC_OFFLINE_DOCUMENTS',
@@ -2410,13 +2683,20 @@ export function createApp(db: DatabaseSync) {
     res.json({ synced_ids: syncedIds, rejected });
   });
 
-  app.post('/api/documents/:id/decision', requireAuth, (req, res) => {
+  app.post('/api/documents/:id/decision', requireAuth, async (req, res) => {
     const docId = String(req.params.id);
-    const doc = db
-      .prepare('SELECT id, project_id, doc_type, reference_code, title, status FROM site_documents WHERE id = ?')
-      .get(docId) as
-      | { id: string; project_id: string; doc_type: string; reference_code: string; title: string; status: string }
-      | undefined;
+    const doc = await dbGet<{
+      id: string;
+      project_id: string;
+      doc_type: string;
+      reference_code: string;
+      title: string;
+      status: string;
+    }>(
+      db,
+      'SELECT id, project_id, doc_type, reference_code, title, status FROM site_documents WHERE id = ?',
+      [docId],
+    );
 
     if (!doc || !isValidCompanyDocType(doc.doc_type)) {
       res.status(404).json({ error: 'Document introuvable.' });
@@ -2424,7 +2704,7 @@ export function createApp(db: DatabaseSync) {
     }
 
     if (
-      !enforceAccess(
+      !(await enforceAccess(
         req,
         res,
         { module: 'documents', action: 'approve', projectId: doc.project_id },
@@ -2434,7 +2714,7 @@ export function createApp(db: DatabaseSync) {
           targetId: docId,
           targetLabel: `${doc.reference_code} — ${doc.title}`,
         },
-      )
+      ))
     ) {
       return;
     }
@@ -2444,7 +2724,7 @@ export function createApp(db: DatabaseSync) {
     if (!canRoleValidateDocType(roleCodes, evalUser.is_super_admin, doc.doc_type)) {
       const def = DOC_MATRIX_BY_TYPE[doc.doc_type];
       const reason = `Matrice GFN : la validation finale de « ${def.title} » est réservée à : ${def.final_validator_label}.`;
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actor: req.authUser!,
         previewInfo: req.previewInfo ?? null,
         action: 'DECIDE_SITE_DOCUMENT',
@@ -2460,30 +2740,34 @@ export function createApp(db: DatabaseSync) {
 
     const decision = req.body?.decision === 'rejected' ? 'rejected' : 'validated';
     const comment = req.body?.comment ? String(req.body.comment).trim() : null;
-    const clientApprovalName = req.body?.client_approval_name ? String(req.body.client_approval_name).trim() : null;
+    const clientApprovalName = req.body?.client_approval_name
+      ? String(req.body.client_approval_name).trim()
+      : null;
     const now = new Date().toISOString();
 
-    db.prepare(
+    await dbRun(
+      db,
       `UPDATE site_documents
        SET status = ?, validator_id = ?, validator_name = ?, validator_comment = ?, validated_at = ?,
            client_approval_name = COALESCE(?, client_approval_name),
            client_approved_at = CASE WHEN ? IS NOT NULL THEN ? ELSE client_approved_at END,
            updated_at = ?
        WHERE id = ?`,
-    ).run(
-      decision,
-      req.authUser!.id,
-      req.authUser!.full_name,
-      comment,
-      now,
-      clientApprovalName,
-      clientApprovalName,
-      now,
-      now,
-      docId,
+      [
+        decision,
+        req.authUser!.id,
+        req.authUser!.full_name,
+        comment,
+        now,
+        clientApprovalName,
+        clientApprovalName,
+        now,
+        now,
+        docId,
+      ],
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: decision === 'validated' ? 'DOCUMENT_VALIDATED' : 'DOCUMENT_REJECTED',
@@ -2511,23 +2795,24 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  app.get('/api/cloud-plans', requireAuth, (req, res) => {
+  app.get('/api/cloud-plans', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const projectFilter = req.query.project_id ? String(req.query.project_id) : undefined;
     const categoryFilter = req.query.category ? String(req.query.category) : undefined;
 
-    const allRows = db
-      .prepare(
-        `SELECT pf.*, p.code as project_code, p.name as project_name
-         FROM plan_pdf_files pf
-         INNER JOIN projects p ON p.id = pf.project_id
-         ORDER BY pf.created_at DESC`,
-      )
-      .all() as unknown as Array<Record<string, unknown>>;
+    const allRows = await dbAll<Record<string, unknown>>(
+      db,
+      `SELECT pf.*, p.code as project_code, p.name as project_name
+       FROM plan_pdf_files pf
+       INNER JOIN projects p ON p.id = pf.project_id
+       ORDER BY pf.created_at DESC`,
+    );
 
     const hasAllRead =
       evalUser.is_super_admin ||
-      evalUser.permissions.some((p) => p.module === 'plans' && p.action === 'read' && p.scope === 'all');
+      evalUser.permissions.some(
+        (p) => p.module === 'plans' && p.action === 'read' && p.scope === 'all',
+      );
 
     const visible = allRows.filter((row) => {
       if (projectFilter && String(row.project_id) !== projectFilter) return false;
@@ -2576,14 +2861,16 @@ export function createApp(db: DatabaseSync) {
       !file_base64
     ) {
       res.status(400).json({
-        error: 'Chantier, catégorie (unifilaire/multifilaire/implantation), référence, titre et fichier PDF requis.',
+        error:
+          'Chantier, catégorie (unifilaire/multifilaire/implantation), référence, titre et fichier PDF requis.',
       });
       return;
     }
 
     if (!canRoleManageCloudPlans(evalUser)) {
-      const reason = 'Seuls les Ingénieurs Énergie, Chefs de chantier et le Super Administrateur peuvent déposer des plans PDF.';
-      writeAuditLog(db, {
+      const reason =
+        'Seuls les Ingénieurs Énergie, Chefs de chantier et le Super Administrateur peuvent déposer des plans PDF.';
+      await writeAuditLog(db, {
         actor: req.authUser!,
         previewInfo: req.previewInfo ?? null,
         action: 'UPLOAD_CLOUD_PLAN_PDF',
@@ -2598,10 +2885,15 @@ export function createApp(db: DatabaseSync) {
     }
 
     const accessPlans = evaluateAccess(evalUser, { module: 'plans', action: 'create', projectId });
-    const accessDocs = evaluateAccess(evalUser, { module: 'documents', action: 'create', projectId });
+    const accessDocs = evaluateAccess(evalUser, {
+      module: 'documents',
+      action: 'create',
+      projectId,
+    });
     if (!accessPlans.allowed && !accessDocs.allowed) {
-      const reason = accessPlans.reason ?? accessDocs.reason ?? 'Chantier hors de votre périmètre.';
-      writeAuditLog(db, {
+      const reason =
+        accessPlans.reason ?? accessDocs.reason ?? 'Chantier hors de votre périmètre.';
+      await writeAuditLog(db, {
         actor: req.authUser!,
         previewInfo: req.previewInfo ?? null,
         action: 'UPLOAD_CLOUD_PLAN_PDF',
@@ -2615,9 +2907,11 @@ export function createApp(db: DatabaseSync) {
       return;
     }
 
-    const projRow = db.prepare('SELECT id, name FROM projects WHERE id = ?').get(projectId) as
-      | { id: string; name: string }
-      | undefined;
+    const projRow = await dbGet<{ id: string; name: string }>(
+      db,
+      'SELECT id, name FROM projects WHERE id = ?',
+      [projectId],
+    );
     if (!projRow) {
       res.status(404).json({ error: 'Chantier introuvable.' });
       return;
@@ -2646,7 +2940,8 @@ export function createApp(db: DatabaseSync) {
       await cloudStorage.putPdf(objectKey, pdfBuffer);
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Erreur lors du transfert vers le stockage cloud.',
+        error:
+          err instanceof Error ? err.message : 'Erreur lors du transfert vers le stockage cloud.',
       });
       return;
     }
@@ -2655,34 +2950,36 @@ export function createApp(db: DatabaseSync) {
     const now = new Date().toISOString();
     const uploaderRoleName = evalUser.roles.map((r) => r.name).join(', ') || 'Ingénieur / Chef';
 
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO plan_pdf_files (
         id, project_id, document_id, plan_category, reference_code, title, version,
         file_name, file_size_bytes, sha256_hex, storage_provider, storage_bucket,
         object_key, visibility, uploaded_by, uploader_name, uploader_role_name, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      projectId,
-      document_id ? String(document_id) : null,
-      categoryRaw,
-      cleanRef,
-      cleanTitle,
-      cleanVersion,
-      validation.safeFileName,
-      pdfBuffer.length,
-      validation.sha256Hex,
-      cloudStorage.provider,
-      cloudStorage.bucketLabel,
-      objectKey,
-      cleanVisibility,
-      req.authUser!.id,
-      req.authUser!.full_name,
-      uploaderRoleName,
-      now,
+      [
+        id,
+        projectId,
+        document_id ? String(document_id) : null,
+        categoryRaw,
+        cleanRef,
+        cleanTitle,
+        cleanVersion,
+        validation.safeFileName,
+        pdfBuffer.length,
+        validation.sha256Hex,
+        cloudStorage.provider,
+        cloudStorage.bucketLabel,
+        objectKey,
+        cleanVisibility,
+        req.authUser!.id,
+        req.authUser!.full_name,
+        uploaderRoleName,
+        now,
+      ],
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: 'UPLOAD_CLOUD_PLAN_PDF',
@@ -2709,27 +3006,25 @@ export function createApp(db: DatabaseSync) {
   app.get('/api/cloud-plans/:id/file', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const fileId = String(req.params.id);
-    const row = db
-      .prepare(
-        `SELECT pf.*, p.name as project_name
-         FROM plan_pdf_files pf
-         INNER JOIN projects p ON p.id = pf.project_id
-         WHERE pf.id = ?`,
-      )
-      .get(fileId) as
-      | {
-          id: string;
-          project_id: string;
-          project_name: string;
-          plan_category: string;
-          reference_code: string;
-          title: string;
-          file_name: string;
-          object_key: string;
-          visibility: string;
-          uploader_name: string;
-        }
-      | undefined;
+    const row = await dbGet<{
+      id: string;
+      project_id: string;
+      project_name: string;
+      plan_category: string;
+      reference_code: string;
+      title: string;
+      file_name: string;
+      object_key: string;
+      visibility: string;
+      uploader_name: string;
+    }>(
+      db,
+      `SELECT pf.*, p.name as project_name
+       FROM plan_pdf_files pf
+       INNER JOIN projects p ON p.id = pf.project_id
+       WHERE pf.id = ?`,
+      [fileId],
+    );
 
     if (!row) {
       res.status(404).json({ error: 'Fichier plan PDF introuvable.' });
@@ -2738,7 +3033,9 @@ export function createApp(db: DatabaseSync) {
 
     const hasAllRead =
       evalUser.is_super_admin ||
-      evalUser.permissions.some((p) => p.module === 'plans' && p.action === 'read' && p.scope === 'all');
+      evalUser.permissions.some(
+        (p) => p.module === 'plans' && p.action === 'read' && p.scope === 'all',
+      );
     const canRead =
       row.visibility === 'all_staff' ||
       hasAllRead ||
@@ -2789,19 +3086,19 @@ export function createApp(db: DatabaseSync) {
   app.delete('/api/cloud-plans/:id', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const fileId = String(req.params.id);
-    const row = db
-      .prepare('SELECT id, project_id, reference_code, title, file_name, object_key, uploaded_by FROM plan_pdf_files WHERE id = ?')
-      .get(fileId) as
-      | {
-          id: string;
-          project_id: string;
-          reference_code: string;
-          title: string;
-          file_name: string;
-          object_key: string;
-          uploaded_by: string;
-        }
-      | undefined;
+    const row = await dbGet<{
+      id: string;
+      project_id: string;
+      reference_code: string;
+      title: string;
+      file_name: string;
+      object_key: string;
+      uploaded_by: string;
+    }>(
+      db,
+      'SELECT id, project_id, reference_code, title, file_name, object_key, uploaded_by FROM plan_pdf_files WHERE id = ?',
+      [fileId],
+    );
 
     if (!row) {
       res.status(404).json({ error: 'Plan PDF introuvable.' });
@@ -2820,9 +3117,9 @@ export function createApp(db: DatabaseSync) {
     }
 
     await cloudStorage.deletePdf(row.object_key).catch(() => {});
-    db.prepare('DELETE FROM plan_pdf_files WHERE id = ?').run(fileId);
+    await dbRun(db, 'DELETE FROM plan_pdf_files WHERE id = ?', [fileId]);
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: 'DELETE_CLOUD_PLAN_PDF',
@@ -2838,26 +3135,24 @@ export function createApp(db: DatabaseSync) {
   // =========================================================================
   // 8. STOCKS, ACHATS, FINANCES (XAF) & MAINTENANCE
   // =========================================================================
-  app.get('/api/inventory', requireAuth, (req, res) => {
-    if (!enforceAccess(req, res, { module: 'inventory', action: 'read' })) return;
-    const items = db
-      .prepare(
-        `SELECT i.*, p.name as project_name FROM inventory_items i LEFT JOIN projects p ON p.id = i.project_id ORDER BY i.name ASC`,
-      )
-      .all();
-    const movements = db
-      .prepare(
-        `SELECT m.*, i.name as item_name, p.name as project_name
-         FROM stock_movements m
-         INNER JOIN inventory_items i ON i.id = m.item_id
-         LEFT JOIN projects p ON p.id = m.project_id
-         ORDER BY m.created_at DESC LIMIT 30`,
-      )
-      .all();
+  app.get('/api/inventory', requireAuth, async (req, res) => {
+    if (!(await enforceAccess(req, res, { module: 'inventory', action: 'read' }))) return;
+    const items = await dbAll(
+      db,
+      `SELECT i.*, p.name as project_name FROM inventory_items i LEFT JOIN projects p ON p.id = i.project_id ORDER BY i.name ASC`,
+    );
+    const movements = await dbAll(
+      db,
+      `SELECT m.*, i.name as item_name, p.name as project_name
+       FROM stock_movements m
+       INNER JOIN inventory_items i ON i.id = m.item_id
+       LEFT JOIN projects p ON p.id = m.project_id
+       ORDER BY m.created_at DESC LIMIT 30`,
+    );
     res.json({ items, movements });
   });
 
-  app.post('/api/inventory/movements', requireAuth, (req, res) => {
+  app.post('/api/inventory/movements', requireAuth, async (req, res) => {
     const { item_id, project_id, movement_type, quantity, reference } = req.body ?? {};
     const qty = Number(quantity || 0);
     if (!item_id || !['in', 'out', 'transfer'].includes(movement_type) || qty <= 0) {
@@ -2882,48 +3177,57 @@ export function createApp(db: DatabaseSync) {
       return;
     }
 
-    const item = db.prepare('SELECT * FROM inventory_items WHERE id = ?').get(String(item_id)) as
-      | { id: string; name: string; quantity: number }
-      | undefined;
+    const item = await dbGet<{ id: string; name: string; quantity: number }>(
+      db,
+      'SELECT * FROM inventory_items WHERE id = ?',
+      [String(item_id)],
+    );
     if (!item) {
       res.status(404).json({ error: 'Article introuvable.' });
       return;
     }
-    if (movement_type === 'out' && item.quantity < qty) {
+    const currentQty = Number(item.quantity);
+    if (movement_type === 'out' && currentQty < qty) {
       res.status(400).json({ error: 'Stock insuffisant pour cette sortie.' });
       return;
     }
 
-    const nextQty = movement_type === 'in' ? item.quantity + qty : movement_type === 'out' ? item.quantity - qty : item.quantity;
+    const nextQty =
+      movement_type === 'in'
+        ? currentQty + qty
+        : movement_type === 'out'
+          ? currentQty - qty
+          : currentQty;
     const now = new Date().toISOString();
-    db.prepare('UPDATE inventory_items SET quantity = ?, project_id = COALESCE(?, project_id), updated_at = ? WHERE id = ?').run(
-      nextQty,
-      project_id ? String(project_id) : null,
-      now,
-      item.id,
+    await dbRun(
+      db,
+      'UPDATE inventory_items SET quantity = ?, project_id = COALESCE(?, project_id), updated_at = ? WHERE id = ?',
+      [nextQty, project_id ? String(project_id) : null, now, item.id],
     );
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO stock_movements (id, item_id, project_id, movement_type, quantity, reference, actor_id, actor_name, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      createId('mov'),
-      item.id,
-      project_id ? String(project_id) : null,
-      movement_type,
-      qty,
-      String(reference || 'BON-MVT').trim(),
-      req.authUser!.id,
-      req.authUser!.full_name,
-      now,
+      [
+        createId('mov'),
+        item.id,
+        project_id ? String(project_id) : null,
+        movement_type,
+        qty,
+        String(reference || 'BON-MVT').trim(),
+        req.authUser!.id,
+        req.authUser!.full_name,
+        now,
+      ],
     );
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       action: `STOCK_MOVEMENT_${String(movement_type).toUpperCase()}`,
       targetType: 'inventory_items',
       targetId: item.id,
       targetLabel: `${item.name} (${qty})`,
-      previousState: { quantity: item.quantity },
+      previousState: { quantity: currentQty },
       newState: { quantity: nextQty },
       outcome: 'ALLOWED',
     });
@@ -2931,18 +3235,17 @@ export function createApp(db: DatabaseSync) {
     res.status(201).json({ success: true, quantity: nextQty });
   });
 
-  app.get('/api/purchases', requireAuth, (req, res) => {
-    if (!enforceAccess(req, res, { module: 'purchases', action: 'read' })) return;
-    const purchases = db
-      .prepare(
-        `SELECT pr.*, p.name as project_name FROM purchase_requests pr INNER JOIN projects p ON p.id = pr.project_id ORDER BY pr.created_at DESC`,
-      )
-      .all();
+  app.get('/api/purchases', requireAuth, async (req, res) => {
+    if (!(await enforceAccess(req, res, { module: 'purchases', action: 'read' }))) return;
+    const purchases = await dbAll(
+      db,
+      `SELECT pr.*, p.name as project_name FROM purchase_requests pr INNER JOIN projects p ON p.id = pr.project_id ORDER BY pr.created_at DESC`,
+    );
     res.json({ purchases });
   });
 
-  app.post('/api/purchases', requireAuth, (req, res) => {
-    if (!enforceAccess(req, res, { module: 'purchases', action: 'create' })) return;
+  app.post('/api/purchases', requireAuth, async (req, res) => {
+    if (!(await enforceAccess(req, res, { module: 'purchases', action: 'create' }))) return;
     const { project_id, title, supplier, amount_xaf } = req.body ?? {};
     if (!project_id || !title || !supplier || Number(amount_xaf) <= 0) {
       res.status(400).json({ error: 'Chantier, libellé, fournisseur et montant XAF positif requis.' });
@@ -2950,20 +3253,22 @@ export function createApp(db: DatabaseSync) {
     }
     const id = createId('pur');
     const now = new Date().toISOString();
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO purchase_requests (id, project_id, title, supplier, amount_xaf, status, requested_by, requester_name, created_at)
        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-    ).run(
-      id,
-      String(project_id),
-      String(title).trim(),
-      String(supplier).trim(),
-      Math.round(Number(amount_xaf)),
-      req.authUser!.id,
-      req.authUser!.full_name,
-      now,
+      [
+        id,
+        String(project_id),
+        String(title).trim(),
+        String(supplier).trim(),
+        Math.round(Number(amount_xaf)),
+        req.authUser!.id,
+        req.authUser!.full_name,
+        now,
+      ],
     );
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       action: 'CREATE_PURCHASE_REQUEST',
       targetType: 'purchase_requests',
@@ -2974,16 +3279,16 @@ export function createApp(db: DatabaseSync) {
     res.status(201).json({ id });
   });
 
-  app.post('/api/purchases/:id/decision', requireAuth, (req, res) => {
+  app.post('/api/purchases/:id/decision', requireAuth, async (req, res) => {
     const id = String(req.params.id);
-    if (!enforceAccess(req, res, { module: 'purchases', action: 'approve' })) return;
+    if (!(await enforceAccess(req, res, { module: 'purchases', action: 'approve' }))) return;
     const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
-    db.prepare('UPDATE purchase_requests SET status = ?, approved_by = ? WHERE id = ?').run(
+    await dbRun(db, 'UPDATE purchase_requests SET status = ?, approved_by = ? WHERE id = ?', [
       decision,
       req.authUser!.full_name,
       id,
-    );
-    writeAuditLog(db, {
+    ]);
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: `PURCHASE_${decision.toUpperCase()}`,
@@ -2995,40 +3300,47 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.get('/api/finance', requireAuth, (req, res) => {
-    if (!enforceAccess(req, res, { module: 'finance', action: 'read' })) return;
-    const entries = db
-      .prepare(
-        `SELECT fe.*, p.name as project_name FROM financial_entries fe INNER JOIN projects p ON p.id = fe.project_id ORDER BY fe.created_at DESC`,
-      )
-      .all();
+  app.get('/api/finance', requireAuth, async (req, res) => {
+    if (!(await enforceAccess(req, res, { module: 'finance', action: 'read' }))) return;
+    const entries = await dbAll(
+      db,
+      `SELECT fe.*, p.name as project_name FROM financial_entries fe INNER JOIN projects p ON p.id = fe.project_id ORDER BY fe.created_at DESC`,
+    );
     res.json({ entries });
   });
 
-  app.post('/api/finance', requireAuth, (req, res) => {
-    if (!enforceAccess(req, res, { module: 'finance', action: 'create' })) return;
+  app.post('/api/finance', requireAuth, async (req, res) => {
+    if (!(await enforceAccess(req, res, { module: 'finance', action: 'create' }))) return;
     const { project_id, entry_type, reference, label, amount_xaf } = req.body ?? {};
-    if (!project_id || !['quote', 'expense', 'invoice'].includes(entry_type) || !reference || !label || Number(amount_xaf) <= 0) {
+    if (
+      !project_id ||
+      !['quote', 'expense', 'invoice'].includes(entry_type) ||
+      !reference ||
+      !label ||
+      Number(amount_xaf) <= 0
+    ) {
       res.status(400).json({ error: 'Chantier, type, référence, libellé et montant XAF requis.' });
       return;
     }
     const id = createId('fin');
     const now = new Date().toISOString();
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO financial_entries (id, project_id, entry_type, reference, label, amount_xaf, status, created_by, creator_name, created_at)
        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-    ).run(
-      id,
-      String(project_id),
-      entry_type,
-      String(reference).trim().toUpperCase(),
-      String(label).trim(),
-      Math.round(Number(amount_xaf)),
-      req.authUser!.id,
-      req.authUser!.full_name,
-      now,
+      [
+        id,
+        String(project_id),
+        entry_type,
+        String(reference).trim().toUpperCase(),
+        String(label).trim(),
+        Math.round(Number(amount_xaf)),
+        req.authUser!.id,
+        req.authUser!.full_name,
+        now,
+      ],
     );
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       action: 'CREATE_FINANCIAL_ENTRY',
       targetType: 'financial_entries',
@@ -3039,29 +3351,34 @@ export function createApp(db: DatabaseSync) {
     res.status(201).json({ id });
   });
 
-  app.post('/api/finance/:id/decision', requireAuth, (req, res) => {
+  app.post('/api/finance/:id/decision', requireAuth, async (req, res) => {
     const id = String(req.params.id);
-    if (!enforceAccess(req, res, { module: 'finance', action: 'approve' })) return;
-    const entry = db.prepare('SELECT * FROM financial_entries WHERE id = ?').get(id) as
-      | { id: string; project_id: string; entry_type: string; amount_xaf: number; status: string; reference: string }
-      | undefined;
+    if (!(await enforceAccess(req, res, { module: 'finance', action: 'approve' }))) return;
+    const entry = await dbGet<{
+      id: string;
+      project_id: string;
+      entry_type: string;
+      amount_xaf: number;
+      status: string;
+      reference: string;
+    }>(db, 'SELECT * FROM financial_entries WHERE id = ?', [id]);
     if (!entry) {
       res.status(404).json({ error: 'Écriture financière introuvable.' });
       return;
     }
     const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
-    db.prepare('UPDATE financial_entries SET status = ?, approved_by = ? WHERE id = ?').run(
+    await dbRun(db, 'UPDATE financial_entries SET status = ?, approved_by = ? WHERE id = ?', [
       decision,
       req.authUser!.full_name,
       id,
-    );
+    ]);
     if (decision === 'approved' && entry.status === 'pending' && entry.entry_type === 'expense') {
-      db.prepare('UPDATE projects SET spent_xaf = spent_xaf + ? WHERE id = ?').run(
-        entry.amount_xaf,
+      await dbRun(db, 'UPDATE projects SET spent_xaf = spent_xaf + ? WHERE id = ?', [
+        Number(entry.amount_xaf),
         entry.project_id,
-      );
+      ]);
     }
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       actor: req.authUser!,
       previewInfo: req.previewInfo ?? null,
       action: `FINANCE_${decision.toUpperCase()}`,
@@ -3075,7 +3392,7 @@ export function createApp(db: DatabaseSync) {
     res.json({ success: true });
   });
 
-  app.get('/api/maintenance', requireAuth, (req, res) => {
+  app.get('/api/maintenance', requireAuth, async (req, res) => {
     const evalUser = req.effectiveUser ?? req.authUser!;
     const evalRes = evaluateAccess(evalUser, { module: 'maintenance', action: 'read' });
     if (!evalRes.allowed) {
@@ -3085,65 +3402,78 @@ export function createApp(db: DatabaseSync) {
 
     let tasks: Array<Record<string, unknown>> = [];
     if (evalRes.matchedScope === 'all') {
-      tasks = db
-        .prepare(
-          `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id ORDER BY mt.scheduled_date ASC`,
-        )
-        .all() as unknown as Array<Record<string, unknown>>;
+      tasks = await dbAll<Record<string, unknown>>(
+        db,
+        `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id ORDER BY mt.scheduled_date ASC`,
+      );
     } else {
       const assigned = evalUser.assigned_project_ids;
       if (assigned.length > 0) {
         const ph = assigned.map(() => '?').join(',');
-        tasks = db
-          .prepare(
-            `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id WHERE mt.project_id IN (${ph}) ORDER BY mt.scheduled_date ASC`,
-          )
-          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+        tasks = await dbAll<Record<string, unknown>>(
+          db,
+          `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id WHERE mt.project_id IN (${ph}) ORDER BY mt.scheduled_date ASC`,
+          assigned,
+        );
       }
     }
     res.json({ tasks });
   });
 
-  app.post('/api/maintenance', requireAuth, (req, res) => {
+  app.post('/api/maintenance', requireAuth, async (req, res) => {
     const { project_id, equipment, task_type, priority, scheduled_date, notes } = req.body ?? {};
     const projectId = String(project_id || '');
     if (!projectId || !equipment) {
       res.status(400).json({ error: 'Chantier et équipement requis.' });
       return;
     }
-    if (!enforceAccess(req, res, { module: 'maintenance', action: 'create', projectId })) return;
+    if (!(await enforceAccess(req, res, { module: 'maintenance', action: 'create', projectId })))
+      return;
 
     const id = createId('mnt');
     const now = new Date().toISOString();
-    db.prepare(
+    await dbRun(
+      db,
       `INSERT INTO maintenance_tasks (id, project_id, equipment, task_type, priority, status, assigned_to_name, scheduled_date, notes, created_at)
        VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
-    ).run(
-      id,
-      projectId,
-      String(equipment).trim(),
-      String(task_type || 'preventive'),
-      String(priority || 'medium'),
-      req.authUser!.full_name,
-      String(scheduled_date || now.slice(0, 10)),
-      String(notes || '').trim(),
-      now,
+      [
+        id,
+        projectId,
+        String(equipment).trim(),
+        String(task_type || 'preventive'),
+        String(priority || 'medium'),
+        req.authUser!.full_name,
+        String(scheduled_date || now.slice(0, 10)),
+        String(notes || '').trim(),
+        now,
+      ],
     );
     res.status(201).json({ id });
   });
 
-  app.patch('/api/maintenance/:id', requireAuth, (req, res) => {
+  app.patch('/api/maintenance/:id', requireAuth, async (req, res) => {
     const taskId = String(req.params.id);
-    const task = db.prepare('SELECT id, project_id FROM maintenance_tasks WHERE id = ?').get(taskId) as
-      | { id: string; project_id: string }
-      | undefined;
+    const task = await dbGet<{ id: string; project_id: string }>(
+      db,
+      'SELECT id, project_id FROM maintenance_tasks WHERE id = ?',
+      [taskId],
+    );
     if (!task) {
       res.status(404).json({ error: 'Intervention introuvable.' });
       return;
     }
-    if (!enforceAccess(req, res, { module: 'maintenance', action: 'update', projectId: task.project_id })) return;
-    const status = ['open', 'in_progress', 'completed'].includes(req.body?.status) ? req.body.status : 'in_progress';
-    db.prepare('UPDATE maintenance_tasks SET status = ? WHERE id = ?').run(status, taskId);
+    if (
+      !(await enforceAccess(req, res, {
+        module: 'maintenance',
+        action: 'update',
+        projectId: task.project_id,
+      }))
+    )
+      return;
+    const status = ['open', 'in_progress', 'completed'].includes(req.body?.status)
+      ? req.body.status
+      : 'in_progress';
+    await dbRun(db, 'UPDATE maintenance_tasks SET status = ? WHERE id = ?', [status, taskId]);
     res.json({ success: true });
   });
 
