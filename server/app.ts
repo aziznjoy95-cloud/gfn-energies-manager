@@ -3135,347 +3135,374 @@ export function createApp(db: DbClient) {
   // =========================================================================
   // 8. STOCKS, ACHATS, FINANCES (XAF) & MAINTENANCE
   // =========================================================================
-  app.get('/api/inventory', requireAuth, async (req, res) => {
-    if (!(await enforceAccess(req, res, { module: 'inventory', action: 'read' }))) return;
-    const items = await dbAll(
-      db,
-      `SELECT i.*, p.name as project_name FROM inventory_items i LEFT JOIN projects p ON p.id = i.project_id ORDER BY i.name ASC`,
-    );
-    const movements = await dbAll(
-      db,
-      `SELECT m.*, i.name as item_name, p.name as project_name
-       FROM stock_movements m
-       INNER JOIN inventory_items i ON i.id = m.item_id
-       LEFT JOIN projects p ON p.id = m.project_id
-       ORDER BY m.created_at DESC LIMIT 30`,
-    );
-    res.json({ items, movements });
-  });
-
-  app.post('/api/inventory/movements', requireAuth, async (req, res) => {
-    const { item_id, project_id, movement_type, quantity, reference } = req.body ?? {};
-    const qty = Number(quantity || 0);
-    if (!item_id || !['in', 'out', 'transfer'].includes(movement_type) || qty <= 0) {
-      res.status(400).json({ error: 'Article, type et quantité positive requis.' });
-      return;
+  // Vérification stricte : Comptable, Directeur Général ou Super Administrateur uniquement
+    function canAccessExecutiveStock(evalUser: AuthenticatedSessionUser): boolean {
+      if (evalUser.is_super_admin || evalUser.is_dg) return true;
+      const allowedCodes = new Set(['comptable', 'directeur_general', 'dg', 'super_admin']);
+      return evalUser.roles.some((r) => allowedCodes.has(r.code.toLowerCase()));
     }
 
-    const requiredAction = movement_type === 'transfer' ? 'approve' : 'create';
-    const evalUser = req.effectiveUser ?? req.authUser!;
-    const evalCreate = evaluateAccess(evalUser, {
-      module: 'inventory',
-      action: requiredAction,
-      projectId: project_id || undefined,
-    });
-    const evalUpdate = evaluateAccess(evalUser, {
-      module: 'inventory',
-      action: 'update',
-      projectId: project_id || undefined,
-    });
-    if (!evalCreate.allowed && !evalUpdate.allowed) {
-      res.status(403).json({ error: evalCreate.reason ?? evalUpdate.reason });
-      return;
-    }
+    // 1. État du stock mensuel + alertes + mouvements
+    app.get('/api/inventory', requireAuth, async (req, res) => {
+      const evalUser = req.effectiveUser ?? req.authUser!;
+      if (!canAccessExecutiveStock(evalUser)) {
+        await writeAuditLog(db, {
+          actor: req.authUser!,
+          previewInfo: req.previewInfo ?? null,
+          action: 'READ_INVENTORY_RESTRICTED',
+          targetType: 'inventory',
+          targetLabel: 'Gestion des stocks',
+          outcome: 'DENIED',
+          reason: 'Accès réservé au Comptable, Directeur Général et Super Administrateur.',
+        });
+        res.status(403).json({
+          error: 'Accès restreint : module réservé à la Comptabilité et à la Direction Générale.',
+        });
+        return;
+      }
 
-    const item = await dbGet<{ id: string; name: string; quantity: number }>(
-      db,
-      'SELECT * FROM inventory_items WHERE id = ?',
-      [String(item_id)],
-    );
-    if (!item) {
-      res.status(404).json({ error: 'Article introuvable.' });
-      return;
-    }
-    const currentQty = Number(item.quantity);
-    if (movement_type === 'out' && currentQty < qty) {
-      res.status(400).json({ error: 'Stock insuffisant pour cette sortie.' });
-      return;
-    }
+      const currentMonth = String(req.query.month || new Date().toISOString().slice(0, 7));
 
-    const nextQty =
-      movement_type === 'in'
-        ? currentQty + qty
-        : movement_type === 'out'
-          ? currentQty - qty
-          : currentQty;
-    const now = new Date().toISOString();
-    await dbRun(
-      db,
-      'UPDATE inventory_items SET quantity = ?, project_id = COALESCE(?, project_id), updated_at = ? WHERE id = ?',
-      [nextQty, project_id ? String(project_id) : null, now, item.id],
-    );
-    await dbRun(
-      db,
-      `INSERT INTO stock_movements (id, item_id, project_id, movement_type, quantity, reference, actor_id, actor_name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        createId('mov'),
-        item.id,
-        project_id ? String(project_id) : null,
-        movement_type,
-        qty,
-        String(reference || 'BON-MVT').trim(),
-        req.authUser!.id,
-        req.authUser!.full_name,
-        now,
-      ],
-    );
-
-    await writeAuditLog(db, {
-      actor: req.authUser!,
-      action: `STOCK_MOVEMENT_${String(movement_type).toUpperCase()}`,
-      targetType: 'inventory_items',
-      targetId: item.id,
-      targetLabel: `${item.name} (${qty})`,
-      previousState: { quantity: currentQty },
-      newState: { quantity: nextQty },
-      outcome: 'ALLOWED',
-    });
-
-    res.status(201).json({ success: true, quantity: nextQty });
-  });
-
-  app.get('/api/purchases', requireAuth, async (req, res) => {
-    if (!(await enforceAccess(req, res, { module: 'purchases', action: 'read' }))) return;
-    const purchases = await dbAll(
-      db,
-      `SELECT pr.*, p.name as project_name FROM purchase_requests pr INNER JOIN projects p ON p.id = pr.project_id ORDER BY pr.created_at DESC`,
-    );
-    res.json({ purchases });
-  });
-
-  app.post('/api/purchases', requireAuth, async (req, res) => {
-    if (!(await enforceAccess(req, res, { module: 'purchases', action: 'create' }))) return;
-    const { project_id, title, supplier, amount_xaf } = req.body ?? {};
-    if (!project_id || !title || !supplier || Number(amount_xaf) <= 0) {
-      res.status(400).json({ error: 'Chantier, libellé, fournisseur et montant XAF positif requis.' });
-      return;
-    }
-    const id = createId('pur');
-    const now = new Date().toISOString();
-    await dbRun(
-      db,
-      `INSERT INTO purchase_requests (id, project_id, title, supplier, amount_xaf, status, requested_by, requester_name, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-      [
-        id,
-        String(project_id),
-        String(title).trim(),
-        String(supplier).trim(),
-        Math.round(Number(amount_xaf)),
-        req.authUser!.id,
-        req.authUser!.full_name,
-        now,
-      ],
-    );
-    await writeAuditLog(db, {
-      actor: req.authUser!,
-      action: 'CREATE_PURCHASE_REQUEST',
-      targetType: 'purchase_requests',
-      targetId: id,
-      targetLabel: `${title} (${amount_xaf} XAF)`,
-      outcome: 'ALLOWED',
-    });
-    res.status(201).json({ id });
-  });
-
-  app.post('/api/purchases/:id/decision', requireAuth, async (req, res) => {
-    const id = String(req.params.id);
-    if (!(await enforceAccess(req, res, { module: 'purchases', action: 'approve' }))) return;
-    const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
-    await dbRun(db, 'UPDATE purchase_requests SET status = ?, approved_by = ? WHERE id = ?', [
-      decision,
-      req.authUser!.full_name,
-      id,
-    ]);
-    await writeAuditLog(db, {
-      actor: req.authUser!,
-      previewInfo: req.previewInfo ?? null,
-      action: `PURCHASE_${decision.toUpperCase()}`,
-      targetType: 'purchase_requests',
-      targetId: id,
-      targetLabel: id,
-      outcome: 'ALLOWED',
-    });
-    res.json({ success: true });
-  });
-
-  app.get('/api/finance', requireAuth, async (req, res) => {
-    if (!(await enforceAccess(req, res, { module: 'finance', action: 'read' }))) return;
-    const entries = await dbAll(
-      db,
-      `SELECT fe.*, p.name as project_name FROM financial_entries fe INNER JOIN projects p ON p.id = fe.project_id ORDER BY fe.created_at DESC`,
-    );
-    res.json({ entries });
-  });
-
-  app.post('/api/finance', requireAuth, async (req, res) => {
-    if (!(await enforceAccess(req, res, { module: 'finance', action: 'create' }))) return;
-    const { project_id, entry_type, reference, label, amount_xaf } = req.body ?? {};
-    if (
-      !project_id ||
-      !['quote', 'expense', 'invoice'].includes(entry_type) ||
-      !reference ||
-      !label ||
-      Number(amount_xaf) <= 0
-    ) {
-      res.status(400).json({ error: 'Chantier, type, référence, libellé et montant XAF requis.' });
-      return;
-    }
-    const id = createId('fin');
-    const now = new Date().toISOString();
-    await dbRun(
-      db,
-      `INSERT INTO financial_entries (id, project_id, entry_type, reference, label, amount_xaf, status, created_by, creator_name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-      [
-        id,
-        String(project_id),
-        entry_type,
-        String(reference).trim().toUpperCase(),
-        String(label).trim(),
-        Math.round(Number(amount_xaf)),
-        req.authUser!.id,
-        req.authUser!.full_name,
-        now,
-      ],
-    );
-    await writeAuditLog(db, {
-      actor: req.authUser!,
-      action: 'CREATE_FINANCIAL_ENTRY',
-      targetType: 'financial_entries',
-      targetId: id,
-      targetLabel: `${reference} — ${amount_xaf} XAF`,
-      outcome: 'ALLOWED',
-    });
-    res.status(201).json({ id });
-  });
-
-  app.post('/api/finance/:id/decision', requireAuth, async (req, res) => {
-    const id = String(req.params.id);
-    if (!(await enforceAccess(req, res, { module: 'finance', action: 'approve' }))) return;
-    const entry = await dbGet<{
-      id: string;
-      project_id: string;
-      entry_type: string;
-      amount_xaf: number;
-      status: string;
-      reference: string;
-    }>(db, 'SELECT * FROM financial_entries WHERE id = ?', [id]);
-    if (!entry) {
-      res.status(404).json({ error: 'Écriture financière introuvable.' });
-      return;
-    }
-    const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
-    await dbRun(db, 'UPDATE financial_entries SET status = ?, approved_by = ? WHERE id = ?', [
-      decision,
-      req.authUser!.full_name,
-      id,
-    ]);
-    if (decision === 'approved' && entry.status === 'pending' && entry.entry_type === 'expense') {
-      await dbRun(db, 'UPDATE projects SET spent_xaf = spent_xaf + ? WHERE id = ?', [
-        Number(entry.amount_xaf),
-        entry.project_id,
-      ]);
-    }
-    await writeAuditLog(db, {
-      actor: req.authUser!,
-      previewInfo: req.previewInfo ?? null,
-      action: `FINANCE_${decision.toUpperCase()}`,
-      targetType: 'financial_entries',
-      targetId: id,
-      targetLabel: `${entry.reference} (${entry.amount_xaf} XAF)`,
-      previousState: { status: entry.status },
-      newState: { status: decision },
-      outcome: 'ALLOWED',
-    });
-    res.json({ success: true });
-  });
-
-  app.get('/api/maintenance', requireAuth, async (req, res) => {
-    const evalUser = req.effectiveUser ?? req.authUser!;
-    const evalRes = evaluateAccess(evalUser, { module: 'maintenance', action: 'read' });
-    if (!evalRes.allowed) {
-      res.status(403).json({ error: evalRes.reason });
-      return;
-    }
-
-    let tasks: Array<Record<string, unknown>> = [];
-    if (evalRes.matchedScope === 'all') {
-      tasks = await dbAll<Record<string, unknown>>(
+      const items = await dbAll<Record<string, unknown>>(
         db,
-        `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id ORDER BY mt.scheduled_date ASC`,
+        `SELECT i.*,
+                s.id AS snapshot_id,
+                COALESCE(s.initial_qty, i.quantity) AS initial_qty,
+                COALESCE(s.min_threshold, i.min_quantity, 5) AS min_threshold,
+                COALESCE(s.unit_price_xaf, i.unit_price_xaf, 0) AS effective_unit_price_xaf,
+                s.recorded_by AS inventory_recorded_by,
+                s.created_at AS inventory_recorded_at
+        FROM inventory_items i
+        LEFT JOIN inventory_monthly_snapshots s
+          ON s.item_id = i.id AND s.period_month = ?
+        ORDER BY i.category ASC, i.name ASC`,
+        [currentMonth],
       );
-    } else {
-      const assigned = evalUser.assigned_project_ids;
-      if (assigned.length > 0) {
-        const ph = assigned.map(() => '?').join(',');
-        tasks = await dbAll<Record<string, unknown>>(
+
+      const movements = await dbAll<Record<string, unknown>>(
+        db,
+        `SELECT m.*, i.name AS item_name, i.sku AS item_sku, i.unit AS item_unit, p.name AS project_name
+        FROM stock_movements m
+        INNER JOIN inventory_items i ON i.id = m.item_id
+        LEFT JOIN projects p ON p.id = m.project_id
+        WHERE substr(m.created_at, 1, 7) = ?
+        ORDER BY m.created_at DESC
+        LIMIT 150`,
+        [currentMonth],
+      );
+
+      // Calcul des totaux du mois par article
+      const enrichedItems = items.map((item) => {
+        const itemMoves = movements.filter((m) => m.item_id === item.id);
+        const totalIn = itemMoves
+          .filter((m) => m.movement_type === 'in')
+          .reduce((acc, m) => acc + Number(m.quantity || 0), 0);
+        const totalOut = itemMoves
+          .filter((m) => m.movement_type === 'out')
+          .reduce((acc, m) => acc + Number(m.quantity || 0), 0);
+
+        const currentQty = Number(item.quantity || 0);
+        const minThreshold = Number(item.min_threshold || 0);
+        const unitPrice = Number(item.effective_unit_price_xaf || 0);
+
+        let alertLevel: 'ok' | 'low' | 'out' = 'ok';
+        if (currentQty <= 0) alertLevel = 'out';
+        else if (currentQty <= minThreshold) alertLevel = 'low';
+
+        return {
+          ...item,
+          total_in_month: totalIn,
+          total_out_month: totalOut,
+          valuation_xaf: Math.round(currentQty * unitPrice),
+          alert_level: alertLevel,
+          has_monthly_init: Boolean(item.snapshot_id),
+        };
+      });
+
+      res.json({
+        period_month: currentMonth,
+        items: enrichedItems,
+        movements,
+        alerts_count: enrichedItems.filter((i) => i.alert_level !== 'ok').length,
+      });
+    });
+
+    // 2. Enregistrer / Mettre à jour le stock initial du mois après inventaire physique
+    app.post('/api/inventory/monthly-init', requireAuth, async (req, res) => {
+      const evalUser = req.effectiveUser ?? req.authUser!;
+      if (!canAccessExecutiveStock(evalUser)) {
+        res.status(403).json({ error: 'Accès refusé.' });
+        return;
+      }
+
+      const { period_month, item_id, new_item, initial_qty, min_threshold, unit_price_xaf, notes } =
+        req.body ?? {};
+      const month = String(period_month || new Date().toISOString().slice(0, 7)).trim();
+      const qty = Math.max(0, Number(initial_qty ?? 0));
+      const minQty = Math.max(0, Number(min_threshold ?? 5));
+      const priceXaf = Math.max(0, Math.round(Number(unit_price_xaf ?? 0)));
+      const now = new Date().toISOString();
+
+      let targetItemId = String(item_id || '').trim();
+
+      // Création d'un nouvel article au catalogue si demandé
+      if (!targetItemId && new_item?.name) {
+        targetItemId = createId('itm');
+        const sku = String(new_item.sku || `MAT-${Date.now().toString().slice(-5)}`)
+          .trim()
+          .toUpperCase();
+        await dbRun(
           db,
-          `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id WHERE mt.project_id IN (${ph}) ORDER BY mt.scheduled_date ASC`,
-          assigned,
+          `INSERT INTO inventory_items (id, sku, name, category, unit, quantity, min_quantity, unit_price_xaf, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            targetItemId,
+            sku,
+            String(new_item.name).trim(),
+            String(new_item.category || 'Matériel Électrique').trim(),
+            String(new_item.unit || 'Unité').trim(),
+            qty,
+            minQty,
+            priceXaf,
+            now,
+          ],
         );
       }
-    }
-    res.json({ tasks });
-  });
 
-  app.post('/api/maintenance', requireAuth, async (req, res) => {
-    const { project_id, equipment, task_type, priority, scheduled_date, notes } = req.body ?? {};
-    const projectId = String(project_id || '');
-    if (!projectId || !equipment) {
-      res.status(400).json({ error: 'Chantier et équipement requis.' });
-      return;
-    }
-    if (!(await enforceAccess(req, res, { module: 'maintenance', action: 'create', projectId })))
-      return;
+      if (!targetItemId) {
+        res.status(400).json({ error: 'Article existant ou nouvel article requis.' });
+        return;
+      }
 
-    const id = createId('mnt');
-    const now = new Date().toISOString();
-    await dbRun(
-      db,
-      `INSERT INTO maintenance_tasks (id, project_id, equipment, task_type, priority, status, assigned_to_name, scheduled_date, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
-      [
-        id,
-        projectId,
-        String(equipment).trim(),
-        String(task_type || 'preventive'),
-        String(priority || 'medium'),
-        req.authUser!.full_name,
-        String(scheduled_date || now.slice(0, 10)),
-        String(notes || '').trim(),
+      const existingSnap = await dbGet<{ id: string }>(
+        db,
+        'SELECT id FROM inventory_monthly_snapshots WHERE period_month = ? AND item_id = ?',
+        [month, targetItemId],
+      );
+
+      if (existingSnap) {
+        await dbRun(
+          db,
+          `UPDATE inventory_monthly_snapshots
+          SET initial_qty = ?, min_threshold = ?, unit_price_xaf = ?, recorded_by = ?, notes = ?, created_at = ?
+          WHERE id = ?`,
+          [qty, minQty, priceXaf, req.authUser!.full_name, String(notes || '').trim(), now, existingSnap.id],
+        );
+      } else {
+        await dbRun(
+          db,
+          `INSERT INTO inventory_monthly_snapshots (id, period_month, item_id, initial_qty, min_threshold, unit_price_xaf, recorded_by, notes, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            createId('snap'),
+            month,
+            targetItemId,
+            qty,
+            minQty,
+            priceXaf,
+            req.authUser!.full_name,
+            String(notes || '').trim(),
+            now,
+          ],
+        );
+      }
+
+      // Recalage du stock courant sur l'inventaire physique validé
+      await dbRun(
+        db,
+        `UPDATE inventory_items
+        SET quantity = ?, min_quantity = ?, unit_price_xaf = ?, updated_at = ?
+        WHERE id = ?`,
+        [qty, minQty, priceXaf, now, targetItemId],
+      );
+
+      await writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'INVENTORY_MONTHLY_INITIALIZATION',
+        targetType: 'inventory_monthly_snapshots',
+        targetId: targetItemId,
+        targetLabel: `Inventaire initial ${month} — Article ${targetItemId}`,
+        newState: { period_month: month, initial_qty: qty, min_threshold: minQty, unit_price_xaf: priceXaf },
+        outcome: 'ALLOWED',
+      });
+
+      res.status(201).json({ success: true, item_id: targetItemId });
+    });
+
+    // 3. Enregistrer un mouvement de stock (Entrée fournisseur ou Sortie chantier)
+    app.post('/api/inventory/movements', requireAuth, async (req, res) => {
+      const evalUser = req.effectiveUser ?? req.authUser!;
+      if (!canAccessExecutiveStock(evalUser)) {
+        res.status(403).json({ error: 'Accès refusé.' });
+        return;
+      }
+
+      const { item_id, project_id, movement_type, quantity, reference, note } = req.body ?? {};
+      const qty = Number(quantity || 0);
+      if (!item_id || !['in', 'out'].includes(movement_type) || qty <= 0) {
+        res.status(400).json({ error: 'Article, sens (entrée/sortie) et quantité positive requis.' });
+        return;
+      }
+
+      const item = await dbGet<{ id: string; name: string; quantity: number; min_quantity: number }>(
+        db,
+        'SELECT id, name, quantity, min_quantity FROM inventory_items WHERE id = ?',
+        [String(item_id)],
+      );
+      if (!item) {
+        res.status(404).json({ error: 'Article introuvable.' });
+        return;
+      }
+
+      const currentQty = Number(item.quantity);
+      if (movement_type === 'out' && currentQty < qty) {
+        res.status(400).json({
+          error: `Stock insuffisant pour « ${item.name} » (disponible : ${currentQty}, demandé : ${qty}).`,
+        });
+        return;
+      }
+
+      const nextQty = movement_type === 'in' ? currentQty + qty : currentQty - qty;
+      const now = new Date().toISOString();
+      const refLabel = [String(reference || '').trim(), String(note || '').trim()]
+        .filter(Boolean)
+        .join(' — ') || (movement_type === 'in' ? 'BON-ENTREE' : 'BON-SORTIE');
+
+      await dbRun(db, 'UPDATE inventory_items SET quantity = ?, updated_at = ? WHERE id = ?', [
+        nextQty,
         now,
-      ],
-    );
-    res.status(201).json({ id });
-  });
+        item.id,
+      ]);
 
-  app.patch('/api/maintenance/:id', requireAuth, async (req, res) => {
-    const taskId = String(req.params.id);
-    const task = await dbGet<{ id: string; project_id: string }>(
-      db,
-      'SELECT id, project_id FROM maintenance_tasks WHERE id = ?',
-      [taskId],
-    );
-    if (!task) {
-      res.status(404).json({ error: 'Intervention introuvable.' });
-      return;
-    }
-    if (
-      !(await enforceAccess(req, res, {
-        module: 'maintenance',
-        action: 'update',
-        projectId: task.project_id,
-      }))
-    )
-      return;
-    const status = ['open', 'in_progress', 'completed'].includes(req.body?.status)
-      ? req.body.status
-      : 'in_progress';
-    await dbRun(db, 'UPDATE maintenance_tasks SET status = ? WHERE id = ?', [status, taskId]);
-    res.json({ success: true });
-  });
+      await dbRun(
+        db,
+        `INSERT INTO stock_movements (id, item_id, project_id, movement_type, quantity, reference, actor_id, actor_name, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          createId('mov'),
+          item.id,
+          project_id ? String(project_id) : null,
+          movement_type,
+          qty,
+          refLabel,
+          req.authUser!.id,
+          req.authUser!.full_name,
+          now,
+        ],
+      );
+
+      await writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: movement_type === 'in' ? 'STOCK_ENTRY' : 'STOCK_EXIT',
+        targetType: 'inventory_items',
+        targetId: item.id,
+        targetLabel: `${item.name} (${movement_type === 'in' ? '+' : '-'}${qty})`,
+        previousState: { quantity: currentQty },
+        newState: { quantity: nextQty, alert_triggered: nextQty <= Number(item.min_quantity || 0) },
+        outcome: 'ALLOWED',
+      });
+
+      res.status(201).json({
+        success: true,
+        quantity: nextQty,
+        low_stock_alert: nextQty <= Number(item.min_quantity || 0),
+      });
+    });
+
+    // 4. Export CSV structuré pour import / saisie dans SAGE
+    app.get('/api/inventory/export-sage', requireAuth, async (req, res) => {
+      const evalUser = req.effectiveUser ?? req.authUser!;
+      if (!canAccessExecutiveStock(evalUser)) {
+        res.status(403).json({ error: 'Accès refusé.' });
+        return;
+      }
+
+      const month = String(req.query.month || new Date().toISOString().slice(0, 7));
+      const items = await dbAll<Record<string, unknown>>(
+        db,
+        `SELECT i.*,
+                COALESCE(s.initial_qty, i.quantity) AS initial_qty,
+                COALESCE(s.min_threshold, i.min_quantity, 5) AS min_threshold,
+                COALESCE(s.unit_price_xaf, i.unit_price_xaf, 0) AS effective_unit_price_xaf
+        FROM inventory_items i
+        LEFT JOIN inventory_monthly_snapshots s
+          ON s.item_id = i.id AND s.period_month = ?
+        ORDER BY i.sku ASC`,
+        [month],
+      );
+
+      const movements = await dbAll<Record<string, unknown>>(
+        db,
+        `SELECT * FROM stock_movements WHERE substr(created_at, 1, 7) = ?`,
+        [month],
+      );
+
+      const headers = [
+        'Periode_Comptable',
+        'Code_Article_SKU',
+        'Designation',
+        'Categorie',
+        'Unite',
+        'Stock_Initial_Mois',
+        'Total_Entrees_Mois',
+        'Total_Sorties_Mois',
+        'Stock_Final_Reel',
+        'Seuil_Alerte',
+        'Statut_Stock',
+        'Prix_Unitaire_XAF',
+        'Valorisation_Stock_XAF',
+      ];
+
+      const lines = [headers.join(';')];
+      for (const it of items) {
+        const itemMoves = movements.filter((m) => m.item_id === it.id);
+        const totalIn = itemMoves
+          .filter((m) => m.movement_type === 'in')
+          .reduce((acc, m) => acc + Number(m.quantity || 0), 0);
+        const totalOut = itemMoves
+          .filter((m) => m.movement_type === 'out')
+          .reduce((acc, m) => acc + Number(m.quantity || 0), 0);
+        const finalQty = Number(it.quantity || 0);
+        const minTh = Number(it.min_threshold || 0);
+        const unitPrice = Number(it.effective_unit_price_xaf || 0);
+        const statusLabel =
+          finalQty <= 0 ? 'RUPTURE' : finalQty <= minTh ? 'ALERTE_STOCK_BAS' : 'NORMAL';
+
+        lines.push(
+          [
+            month,
+            `"${String(it.sku || it.id).replace(/"/g, '""')}"`,
+            `"${String(it.name || '').replace(/"/g, '""')}"`,
+            `"${String(it.category || '').replace(/"/g, '""')}"`,
+            `"${String(it.unit || 'U').replace(/"/g, '""')}"`,
+            Number(it.initial_qty || 0),
+            totalIn,
+            totalOut,
+            finalQty,
+            minTh,
+            statusLabel,
+            unitPrice,
+            Math.round(finalQty * unitPrice),
+          ].join(';'),
+        );
+      }
+
+      await writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'EXPORT_INVENTORY_SAGE_CSV',
+        targetType: 'inventory',
+        targetLabel: `Export SAGE ${month}`,
+        outcome: 'ALLOWED',
+      });
+
+      const csvContent = '\uFEFF' + lines.join('\r\n');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="GFN_ENERGIES_Stock_SAGE_${month}.csv"`);
+      res.send(csvContent);
+    });
 
   return app;
 }

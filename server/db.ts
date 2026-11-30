@@ -339,6 +339,19 @@ export async function initDatabase(dbFilePath?: string): Promise<Client> {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS inventory_monthly_snapshots (
+      id TEXT PRIMARY KEY,
+      period_month TEXT NOT NULL,           -- Format 'YYYY-MM', ex: '2026-12'
+      item_id TEXT NOT NULL,
+      initial_qty REAL NOT NULL DEFAULT 0,
+      min_threshold REAL NOT NULL DEFAULT 0,
+      unit_price_xaf INTEGER NOT NULL DEFAULT 0,
+      recorded_by TEXT NOT NULL,
+      notes TEXT,
+      created_at TEXT NOT NULL,
+      UNIQUE(period_month, item_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_login_history_created ON login_history(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_daily_reports_project ON daily_reports(project_id, report_date DESC);
