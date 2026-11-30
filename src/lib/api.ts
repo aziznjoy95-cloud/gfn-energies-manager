@@ -302,7 +302,19 @@ export const apiClient = {
     body: { decision: 'validated' | 'rejected'; comment?: string; client_approval_name?: string },
   ) => request<{ success: boolean; status: string }>(`/api/documents/${id}/decision`, { method: 'POST', body }),
 
-  getInventory: () => request<{ items: InventoryItem[]; movements: StockMovement[] }>('/api/inventory'),
+  getInventory: (month?: string) =>
+    request<{
+      period_month: string;
+      items: InventoryItem[];
+      movements: StockMovement[];
+      alerts_count: number;
+    }>(month ? `/api/inventory?month=${encodeURIComponent(month)}` : '/api/inventory'),
+
+  saveMonthlyInventoryInit: (body: Record<string, unknown>) =>
+    request<{ success: boolean; item_id: string }>('/api/inventory/monthly-init', {
+      method: 'POST',
+      body,
+    }),
 
   createStockMovement: (body: {
     item_id: string;
@@ -310,7 +322,34 @@ export const apiClient = {
     movement_type: 'in' | 'out' | 'transfer';
     quantity: number;
     reference: string;
-  }) => request<{ success: boolean; quantity: number }>('/api/inventory/movements', { method: 'POST', body }),
+    note?: string;
+  }) =>
+    request<{ success: boolean; quantity: number; low_stock_alert?: boolean }>(
+      '/api/inventory/movements',
+      { method: 'POST', body },
+    ),
+
+    exportInventorySageCsv: async (month: string): Promise<Blob> => {
+      const headers: Record<string, string> = {};
+      if (memoryToken) {
+        headers.Authorization = `Bearer ${memoryToken}`;
+      }
+      if (memoryPreviewRoleId) {
+        headers['X-Preview-Role-Id'] = memoryPreviewRoleId;
+        if (memoryPreviewUserId) {
+          headers['X-Preview-User-Id'] = memoryPreviewUserId;
+        }
+      }
+      const res = await fetch(
+        `/api/inventory/export-sage?month=${encodeURIComponent(month)}`,
+        { headers },
+      );
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        throw new ApiError(res.status, payload.error || `Erreur export SAGE (${res.status})`);
+      }
+      return res.blob();
+    },
 
   getPurchases: () => request<{ purchases: PurchaseRequest[] }>('/api/purchases'),
 

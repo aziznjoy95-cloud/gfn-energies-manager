@@ -42,28 +42,38 @@ interface DashboardOverviewProps {
 export function DashboardOverview({
   user,
   roles = [],
-  projects,
-  reports,
+  projects = [],
+  reports = [],
   documents = [],
-  financeEntries,
-  maintenanceTasks,
-  auditLogs,
+  financeEntries = [],
+  maintenanceTasks = [],
+  auditLogs = [],
   onNavigate,
   onOpenDocType,
   onInspectRole,
 }: DashboardOverviewProps) {
-  const totalBudget = projects.reduce((acc, p) => acc + p.budget_xaf, 0);
-  const totalSpent = projects.reduce((acc, p) => acc + p.spent_xaf, 0);
-  const pendingApprovals = financeEntries.filter((e) => e.status === 'pending').length;
-  const openMaintenance = maintenanceTasks.filter((t) => t.status !== 'completed').length;
-  const roleCodes = user.roles.map((r) => r.code);
-  const pendingDocsToValidate = documents.filter(
-    (d) => d.status === 'submitted' && canRoleValidateDocType(roleCodes, user.is_super_admin, d.doc_type),
+  const safeProjects = Array.isArray(projects) ? projects : [];
+  const safeReports = Array.isArray(reports) ? reports : [];
+  const safeDocuments = Array.isArray(documents) ? documents : [];
+  const safeFinanceEntries = Array.isArray(financeEntries) ? financeEntries : [];
+  const safeMaintenanceTasks = Array.isArray(maintenanceTasks) ? maintenanceTasks : [];
+  const safeAuditLogs = Array.isArray(auditLogs) ? auditLogs : [];
+  const safeRoles = Array.isArray(roles) ? roles : [];
+
+  const totalBudget = safeProjects.reduce((acc, p) => acc + (p.budget_xaf || 0), 0);
+  const totalSpent = safeProjects.reduce((acc, p) => acc + (p.spent_xaf || 0), 0);
+  const pendingApprovals = safeFinanceEntries.filter((e) => e.status === 'pending').length;
+  const openMaintenance = safeMaintenanceTasks.filter((t) => t.status !== 'completed').length;
+  const roleCodes = Array.isArray(user?.roles) ? user.roles.map((r) => r.code) : [];
+  const pendingDocsToValidate = safeDocuments.filter(
+    (d) =>
+      d.status === 'submitted' &&
+      canRoleValidateDocType(roleCodes, Boolean(user?.is_super_admin), d.doc_type),
   ).length;
   const isFieldUser =
-    !user.is_super_admin &&
-    !user.is_dg &&
-    (roleCodes.includes('technicien') || roleCodes.includes('chef_chantier'));
+    !user?.is_super_admin &&
+    !user?.is_dg &&
+    (roleCodes.includes('technicien') || roleCodes.includes('chef_chantier'));;
 
   return (
     <div className="space-y-5 sm:space-y-8">

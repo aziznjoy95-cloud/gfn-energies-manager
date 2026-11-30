@@ -128,37 +128,10 @@ interface StockMovementRow {
 }
 
 function StockManagementPanel({
-  token,
-  previewHeaders = {},
-  projects,
+  projects = [],
 }: {
-  token?: string | null;
-  previewHeaders?: Record<string, string>;
-  projects: Array<{ id: string; code: string; name: string }>;
+  projects?: Array<{ id: string; code: string; name: string }>;
 }) {
-  const resolvedToken = React.useMemo(() => {
-    if (token) return token;
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (!k) continue;
-      const val = localStorage.getItem(k);
-      if (
-        val &&
-        (k.toLowerCase().includes('token') ||
-          k.toLowerCase().includes('session') ||
-          k.toLowerCase().includes('gfn'))
-      ) {
-        try {
-          const parsed = JSON.parse(val);
-          if (typeof parsed === 'string' && parsed.includes('.')) return parsed;
-          if (parsed && typeof parsed.token === 'string') return parsed.token;
-        } catch {
-          if (val.includes('.')) return val;
-        }
-      }
-    }
-    return '';
-  }, [token]);
   const [selectedMonth, setSelectedMonth] = React.useState<string>(() =>
     new Date().toISOString().slice(0, 7),
   );
@@ -192,46 +165,44 @@ function StockManagementPanel({
   const [movReference, setMovReference] = React.useState<string>('');
   const [movNote, setMovNote] = React.useState<string>('');
 
-  const authHeaders = React.useMemo(
-    () => ({
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${resolvedToken}`,
-      ...previewHeaders,
-    }),
-    [resolvedToken, previewHeaders],
-  );
-
   const loadInventory = React.useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/inventory?month=${encodeURIComponent(selectedMonth)}`, {
-        headers: authHeaders,
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Impossible de charger la gestion des stocks.');
-      }
-      const loadedItems: StockItemRow[] = Array.isArray(data.items) ? data.items : [];
-      setItems(loadedItems);
-      setMovements(Array.isArray(data.movements) ? data.movements : []);
+      const data = await apiClient.getInventory(selectedMonth);
+      const loadedItems: StockItemRow[] = Array.isArray(data?.items)
+          ? (data.items as unknown as StockItemRow[])
+          : [];
+        setItems(loadedItems);
+        setMovements(
+          Array.isArray(data?.movements)
+            ? (data.movements as unknown as StockMovementRow[])
+            : [],
+        );
+
       if (loadedItems.length > 0) {
-        if (!initItemId) {
-          setInitItemId(loadedItems[0].id);
-          setInitQty(String(loadedItems[0].quantity ?? 0));
-          setInitMinThreshold(String(loadedItems[0].min_threshold ?? 5));
-          setInitUnitPriceXaf(String(loadedItems[0].effective_unit_price_xaf ?? 0));
-        }
-        if (!movItemId) {
-          setMovItemId(loadedItems[0].id);
-        }
+        setInitItemId((prev) => {
+          if (prev && loadedItems.some((it) => it.id === prev)) return prev;
+          const first = loadedItems[0];
+          setInitQty(String(first.quantity ?? 0));
+          setInitMinThreshold(String(first.min_threshold ?? 5));
+          setInitUnitPriceXaf(String(first.effective_unit_price_xaf ?? 0));
+          return first.id;
+        });
+        setMovItemId((prev) =>
+          prev && loadedItems.some((it) => it.id === prev) ? prev : loadedItems[0].id,
+        );
+      } else {
+        setInitMode('new');
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erreur réseau.');
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Impossible de charger la gestion des stocks.',
+      );
     } finally {
       setLoading(false);
     }
-  }, [selectedMonth, authHeaders, initItemId, movItemId]);
+  }, [selectedMonth]);
 
   React.useEffect(() => {
     loadInventory();
@@ -254,7 +225,7 @@ function StockManagementPanel({
     setSuccessMsg(null);
     try {
       const payload =
-        initMode === 'existing'
+        initMode === 'existing' && items.length > 0
           ? {
               period_month: selectedMonth,
               item_id: initItemId,
@@ -277,15 +248,8 @@ function StockManagementPanel({
               notes: initNotes,
             };
 
-      const res = await fetch('/api/inventory/monthly-init', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Erreur lors de l'enregistrement de l'inventaire.");
-      }
+      await apiClient.saveMonthlyInventoryInit(payload);
+
       setSuccessMsg(`Stock initial du mois ${selectedMonth} enregistré avec succès.`);
       setNewSku('');
       setNewName('');
@@ -293,7 +257,9 @@ function StockManagementPanel({
       await loadInventory();
       setActiveSubTab('status');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erreur inattendue.');
+      setErrorMsg(
+        err instanceof Error ? err.message : "Erreur lors de l'enregistrement de l'inventaire.",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -305,24 +271,17 @@ function StockManagementPanel({
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const res = await fetch('/api/inventory/movements', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          item_id: movItemId,
-          movement_type: movType,
-          project_id: movProjectId || null,
-          quantity: Number(movQuantity),
-          reference: movReference,
-          note: movNote,
-        }),
+      const data = await apiClient.createStockMovement({
+        item_id: movItemId,
+        movement_type: movType,
+        project_id: movProjectId || null,
+        quantity: Number(movQuantity),
+        reference: movReference,
+        note: movNote,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Erreur lors de l'enregistrement du mouvement.");
-      }
+
       setSuccessMsg(
-        data.low_stock_alert
+        data?.low_stock_alert
           ? 'Mouvement enregistré. ATTENTION : cet article vient de passer sous son seuil d’alerte !'
           : 'Mouvement de stock enregistré et valorisation actualisée.',
       );
@@ -332,7 +291,9 @@ function StockManagementPanel({
       await loadInventory();
       setActiveSubTab('status');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erreur inattendue.');
+      setErrorMsg(
+        err instanceof Error ? err.message : "Erreur lors de l'enregistrement du mouvement.",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -341,20 +302,7 @@ function StockManagementPanel({
   const handleExportSageCsv = async () => {
     setErrorMsg(null);
     try {
-      const res = await fetch(
-        `/api/inventory/export-sage?month=${encodeURIComponent(selectedMonth)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${resolvedToken}`,
-            ...previewHeaders,
-          },
-        },
-      );
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || "Échec de l'export CSV SAGE.");
-      }
-      const blob = await res.blob();
+      const blob = await apiClient.exportInventorySageCsv(selectedMonth);
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -713,20 +661,21 @@ function StockManagementPanel({
           <div className="flex gap-3">
             <button
               type="button"
+              disabled={items.length === 0}
               onClick={() => setInitMode('existing')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-                initMode === 'existing'
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border disabled:opacity-40 ${
+                initMode === 'existing' && items.length > 0
                   ? 'bg-slate-900 text-white border-slate-900'
                   : 'bg-white text-slate-700 border-slate-300'
               }`}
             >
-              Article existant au catalogue
+              Article existant au catalogue ({items.length})
             </button>
             <button
               type="button"
               onClick={() => setInitMode('new')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-                initMode === 'new'
+                initMode === 'new' || items.length === 0
                   ? 'bg-slate-900 text-white border-slate-900'
                   : 'bg-white text-slate-700 border-slate-300'
               }`}
@@ -735,7 +684,7 @@ function StockManagementPanel({
             </button>
           </div>
 
-          {initMode === 'existing' ? (
+          {initMode === 'existing' && items.length > 0 ? (
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Article concerné
@@ -988,7 +937,7 @@ function StockManagementPanel({
           <div className="pt-2">
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || items.length === 0}
               className="px-5 py-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold shadow-sm disabled:opacity-50"
             >
               {submitting ? 'Enregistrement...' : 'Valider le Mouvement'}
@@ -999,6 +948,7 @@ function StockManagementPanel({
     </div>
   );
 }
+
 
 export default function App() {
   const [bootStatus, setBootStatus] = useState<{
@@ -1349,9 +1299,16 @@ export default function App() {
       label: hasAccess('plans', 'read') || hasAccess('documents', 'read') ? 'Documents & Matrice' : 'Plans PDF (Cloud)',
       Icon: FileCode2,
     });
-    if (hasAccess('inventory', 'read') || hasAccess('purchases', 'read')) {
-      operations.push({ id: 'inventory', label: 'Stocks & Achats', Icon: Package });
+    if (
+      activeUser.is_super_admin ||
+      activeUser.is_dg ||
+      activeUser.roles.some((r) =>
+        ['comptable', 'directeur_general', 'dg', 'super_admin'].includes(r.code.toLowerCase()),
+      )
+    ) {
+      operations.push({ id: 'inventory', label: 'Stocks & SAGE', Icon: Package });
     }
+
     if (hasAccess('finance', 'read')) {
       operations.push({ id: 'finance', label: 'Finances (XAF)', Icon: Wallet });
     }
@@ -1933,23 +1890,14 @@ export default function App() {
               )}
 
           {activeTab === 'inventory' &&
-          activeUser &&
-          (activeUser.is_super_admin ||
-            activeUser.is_dg ||
-            activeUser.roles.some((r) =>
-              ['comptable', 'directeur_general', 'dg', 'super_admin'].includes(
-                r.code.toLowerCase(),
-              ),
-            )) && (
-            <StockManagementPanel
-              previewHeaders={
-                typeof previewRoleId !== 'undefined' && previewRoleId
-                  ? { 'X-Preview-Role-Id': previewRoleId }
-                  : {}
-              }
-              projects={projects}
-            />
-          )}
+            activeUser &&
+            (activeUser.is_super_admin ||
+              activeUser.is_dg ||
+              activeUser.roles.some((r) =>
+                ['comptable', 'directeur_general', 'dg', 'super_admin'].includes(
+                  r.code.toLowerCase(),
+                ),
+              )) && <StockManagementPanel projects={projects} />}
 
           {(activeTab === 'finance' || activeTab === 'maintenance') &&
             activeUser && (

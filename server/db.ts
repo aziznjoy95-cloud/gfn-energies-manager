@@ -360,6 +360,19 @@ export async function initDatabase(dbFilePath?: string): Promise<Client> {
     CREATE INDEX IF NOT EXISTS idx_plan_pdf_project ON plan_pdf_files(project_id, plan_category, created_at DESC);
   `);
 
+  const inventoryAlterStatements = [
+    'ALTER TABLE inventory_items ADD COLUMN min_quantity REAL NOT NULL DEFAULT 5',
+    'ALTER TABLE inventory_items ADD COLUMN unit_price_xaf INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE inventory_items ADD COLUMN updated_at TEXT',
+  ];
+  for (const stmt of inventoryAlterStatements) {
+    try {
+      await db.execute(stmt);
+    } catch {
+      // Spalte existiert bereits
+    }
+  }
+  
   await seedInitialCatalogAndSites(db);
   return db;
 }
