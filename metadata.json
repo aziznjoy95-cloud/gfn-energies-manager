@@ -1,0 +1,6 @@
+{
+  "name": "GFN ENERGIES MANAGER",
+  "description": "ERP métier intégré et gouvernance des accès pour GFN ENERGIES SARL : chantiers solaires, rapports terrain hors ligne, stocks, finances XAF, rôles personnalisés et traçabilité.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

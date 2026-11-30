@@ -1,0 +1,443 @@
+# **GFN ENERGIES MANAGER**
+
+## **Cahier des charges définitif – Version 1.1**
+
+[Rio Rancho Solar Panel Cleaning — Clean Panels. Maximum Power.](https://images.openai.com/static-rsc-4/KL7k8K467TWQvy6DXajnszm3Q3AUL3DV7BlqFgSQ9Tqqecg2OhQ7i9fakTvyJZRW3OZwmHHj4JlOC8sr9nOLwUwYfhOnzrLFx8aXPMgZtvE5tscRfa8JrLZ-P_lzjbj9s9Gy0yd0FoucayFuY4HOPPIN9lvvD6gv0p_mL5mfY_s?purpose=inline)
+
+**GFN ENERGIES SARL**
+
+## **GFN ENERGIES MANAGER**
+
+Architecture et gouvernance validées
+
+Version 1.1 – 30 novembre 2026
+
+Les dernières décisions sont intégrées au cahier des charges. Elles définissent désormais définitivement la gouvernance des comptes et des autorisations de l'application.
+
+## **1. Décisions officiellement validées**
+
+| Paramètre                       | Décision définitive                    |
+| ------------------------------- | -------------------------------------- |
+| Application mobile              | Android et iOS                         |
+| Interface Web                   | Oui                                    |
+| Technologie mobile              | Flutter                                |
+| Technologie Web                 | Next.js                                |
+| Backend                         | Supabase                               |
+| Base de données                 | PostgreSQL                             |
+| Hébergement                     | Cloud sécurisé                         |
+| Gestion financière              | Intégrée                               |
+| Utilisateurs                    | Tous les acteurs de l'entreprise       |
+| Administrateur principal        | Super Administrateur                   |
+| Création du Super Admin         | Bootstrap initial sécurisé             |
+| Administration par le DG        | Non                                    |
+| Création de rôles personnalisés | Oui                                    |
+| Langue                          | Français                               |
+| Monnaie principale              | XAF                                    |
+| Fuseau horaire                  | Africa/Douala                          |
+| Fonctionnement hors connexion   | Obligatoire pour les fonctions terrain |
+
+**Décision fondamentale :** le Super Administrateur et le Directeur Général sont deux fonctions indépendantes. Le Super Administrateur contrôle les accès au système ; le Directeur Général dirige les activités de l'entreprise.
+
+## **2. Gouvernance définitive des utilisateurs**
+
+### **2.1 Super Administrateur – Propriétaire technique de la plateforme**
+
+Le Super Administrateur est le compte principal de gestion de GFN ENERGIES MANAGER.
+
+Il dispose exclusivement du pouvoir d'administration des identités et des autorisations.
+
+Ses responsabilités sont :
+
+- Créer les comptes utilisateurs.
+- Modifier les informations des comptes.
+- Attribuer et retirer les rôles.
+- Créer des rôles personnalisés.
+- Définir les permissions de chaque rôle.
+- Affecter les utilisateurs aux projets.
+- Activer, suspendre ou désactiver des comptes.
+- Déclencher les procédures de réinitialisation des mots de passe.
+- Consulter les historiques de connexion.
+- Consulter les journaux d'audit.
+- Gérer les paramètres de sécurité.
+- Administrer les paramètres techniques de la plateforme.
+
+Il pourra également créer des comptes pour les promoteurs et le Directeur Général, sans leur transmettre ses privilèges d'administration.
+
+### **2.2 Directeur Général – Responsable exécutif**
+
+Le Directeur Général disposera d'un accès global aux fonctionnalités métier autorisées.
+
+Il pourra :
+
+- Superviser tous les chantiers.
+- Consulter les rapports journaliers.
+- Suivre les ingénieurs et les techniciens.
+- Contrôler les budgets et les dépenses.
+- Valider les devis et les opérations financières selon les délégations.
+- Consulter les indicateurs de performance.
+- Superviser les stocks et les achats.
+- Consulter les documents techniques.
+- Piloter la maintenance et les interventions.
+- Consulter les rapports de gestion.
+
+En revanche, il ne pourra pas :
+
+- Créer des comptes utilisateurs.
+- Supprimer ou suspendre des comptes.
+- Modifier les rôles des employés.
+- Créer ou modifier les permissions.
+- Modifier le rôle du Super Administrateur.
+- Accéder aux paramètres réservés à l'administration technique.
+
+## **Séparation des responsabilités**
+
+**SUPER ADMINISTRATEUR**
+
+Système
+
+Comptes • Rôles • Permissions • Sécurité • Paramètres
+
+Deux responsabilités indépendantes
+
+**DIRECTEUR GÉNÉRAL**
+
+Entreprise
+
+Projets • Finances • Personnel • Technique • Performance
+
+### **2.3 Création initiale du Super Administrateur par Bootstrap**
+
+Le premier compte administrateur sera créé lors de l'installation initiale de l'application.
+
+Il ne devra pas être possible de créer un Super Administrateur depuis une page d'inscription publique.
+
+La procédure recommandée :
+
+1. Le développeur déploie le backend et la base de données.
+2. Il exécute un script d'initialisation sécurisé.
+3. Le script crée le premier compte Super Administrateur.
+4. Le système vérifie que ce compte est unique.
+5. Les identifiants sont transmis de manière sécurisée au propriétaire désigné.
+6. À la première connexion, l'administrateur définit son mot de passe personnel et active l'authentification multifacteur.
+7. Le système inscrit l'opération dans le journal d'audit.
+8. Le script de Bootstrap est ensuite désactivé et ne peut pas être exécuté une seconde fois pour créer un autre Super Administrateur.
+
+Le compte sera associé à une adresse e-mail professionnelle contrôlée par son propriétaire.
+
+**Protection contre le verrouillage :** une procédure de récupération d'urgence devra être documentée. Elle reposera sur une vérification d'identité et une intervention sécurisée au niveau de l'infrastructure, avec journalisation obligatoire.
+
+## **3. Gestion des rôles personnalisés**
+
+Cette décision est particulièrement importante pour l'évolution de l'entreprise.
+
+L'application ne devra pas être limitée à une liste rigide de fonctions.
+
+Le Super Administrateur pourra créer de nouveaux rôles en fonction de l'organisation de GFN ENERGIES.
+
+Exemples :
+
+- Responsable des achats.
+- Responsable logistique.
+- Responsable qualité.
+- Responsable maintenance.
+- Responsable commercial.
+- Assistant administratif.
+- Auditeur interne.
+- Responsable de département.
+
+### **Exemple de création d'un rôle personnalisé**
+
+**CRÉER UN RÔLE**
+
+Super Admin
+
+NOM DU RÔLE
+
+**Responsable logistique**
+
+**Permissions à attribuer**
+
+**Stocks**
+
+Consulter les stocks
+
+Enregistrer les entrées
+
+Enregistrer les sorties
+
+Valider les transferts
+
+**Achats**
+
+Créer des demandes d'achat
+
+Valider les commandes
+
+**Finances**
+
+Consulter les finances
+
+**Rapports**
+
+Consulter les rapports
+
+Permissions sélectionnées
+
+**5**
+
+Utiliser cet exemple de configuration
+
+Maquette illustrative : la sauvegarde réelle des rôles sera implémentée dans l'application.
+
+### **Granularité des permissions**
+
+Chaque permission devra être définie selon plusieurs dimensions :
+
+| Dimension  | Exemple                  |
+| ---------- | ------------------------ |
+| Module     | Stocks                   |
+| Action     | Modifier                 |
+| Ressource  | Stock d'un chantier      |
+| Périmètre  | Chantiers attribués      |
+| Validation | Avec ou sans approbation |
+
+Les opérations disponibles comprendront notamment :
+
+- Créer.
+- Consulter.
+- Modifier.
+- Supprimer ou archiver.
+- Soumettre.
+- Valider.
+- Rejeter.
+- Exporter.
+- Administrer.
+
+Un rôle pourra ainsi consulter les factures sans avoir le droit de les modifier ou de les valider.
+
+### **Règles de protection**
+
+- Le rôle Super Administrateur ne sera pas attribuable depuis l'interface normale de gestion des rôles.
+- Le Directeur Général ne pourra pas modifier les autorisations.
+- Une modification de rôle sera immédiatement journalisée.
+- Une modification de permissions ne devra pas laisser une ancienne session conserver indéfiniment ses droits.
+- Les autorisations seront vérifiées côté serveur, pas seulement dans l'interface.
+
+## **4. Cycle de vie complet des comptes**
+
+Le système devra gérer les états suivants :
+
+\#chatgpt-mermaid-\_r_23g\_{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;fill:rgb(26, 28, 31);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_23g\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_23g\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_23g\_ .error-icon{fill:rgba(255, 255, 255, 0.9607843137254902);}#chatgpt-mermaid-\_r_23g\_ .error-text{fill:rgb(26, 28, 31);stroke:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_23g\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_23g\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_23g\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_23g\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_23g\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_23g\_ .marker{fill:rgba(26, 28, 30, 0.49411764705882355);stroke:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23g\_ .marker.cross{stroke:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23g\_ svg{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;}#chatgpt-mermaid-\_r_23g\_ p{margin:0;}#chatgpt-mermaid-\_r_23g\_ defs [id$="-barbEnd"]{fill:rgba(26, 28, 30, 0.49411764705882355);stroke:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23g\_ g.stateGroup text{fill:rgb(83, 154, 248);stroke:none;font-size:10px;}#chatgpt-mermaid-\_r_23g\_ g.stateGroup text{fill:rgb(26, 28, 31);stroke:none;font-size:10px;}#chatgpt-mermaid-\_r_23g\_ g.stateGroup .state-title{font-weight:bolder;fill:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ g.stateGroup rect{fill:rgb(224, 237, 254);stroke:rgb(83, 154, 248);}#chatgpt-mermaid-\_r_23g\_ g.stateGroup line{stroke:rgba(26, 28, 30, 0.49411764705882355);stroke-width:1;}#chatgpt-mermaid-\_r_23g\_ .transition{stroke:rgba(26, 28, 30, 0.49411764705882355);stroke-width:1;fill:none;}#chatgpt-mermaid-\_r_23g\_ .stateGroup .composit{fill:transparent;border-bottom:1px;}#chatgpt-mermaid-\_r_23g\_ .stateGroup .alt-composit{fill:#e0e0e0;border-bottom:1px;}#chatgpt-mermaid-\_r_23g\_ .state-note{stroke:rgb(107, 198, 127);fill:rgba(255, 255, 255, 0.9607843137254902);}#chatgpt-mermaid-\_r_23g\_ .state-note text{fill:rgb(26, 28, 31);stroke:none;font-size:10px;}#chatgpt-mermaid-\_r_23g\_ .stateLabel .box{stroke:none;stroke-width:0;fill:rgb(224, 237, 254);opacity:0.5;}#chatgpt-mermaid-\_r_23g\_ .edgeLabel .label rect{fill:rgb(224, 237, 254);opacity:0.5;}#chatgpt-mermaid-\_r_23g\_ .edgeLabel{background-color:rgb(255, 255, 255);text-align:center;}#chatgpt-mermaid-\_r_23g\_ .edgeLabel p{background-color:rgb(255, 255, 255);}#chatgpt-mermaid-\_r_23g\_ .edgeLabel rect{opacity:0.5;background-color:rgb(255, 255, 255);fill:rgb(255, 255, 255);}#chatgpt-mermaid-\_r_23g\_ .edgeLabel .label text{fill:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ .label div .edgeLabel{color:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ .stateLabel text{fill:rgb(26, 28, 31);font-size:10px;font-weight:bold;}#chatgpt-mermaid-\_r_23g\_ .node circle.state-start{fill:rgba(26, 28, 30, 0.49411764705882355);stroke:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23g\_ .node .fork-join{fill:rgba(26, 28, 30, 0.49411764705882355);stroke:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23g\_ .node circle.state-end{fill:rgb(83, 154, 248);stroke:transparent;stroke-width:1.5;}#chatgpt-mermaid-\_r_23g\_ .end-state-inner{fill:transparent;stroke-width:1.5;}#chatgpt-mermaid-\_r_23g\_ .node rect{fill:rgb(224, 237, 254);stroke:rgb(83, 154, 248);stroke-width:1px;}#chatgpt-mermaid-\_r_23g\_ .node polygon{fill:rgb(224, 237, 254);stroke:rgb(83, 154, 248);stroke-width:1px;}#chatgpt-mermaid-\_r_23g\_ [id$="-barbEnd"]{fill:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23g\_ .statediagram-cluster rect{fill:rgb(224, 237, 254);stroke:rgb(83, 154, 248);stroke-width:1px;}#chatgpt-mermaid-\_r_23g\_ .cluster-label,#chatgpt-mermaid-\_r_23g\_ .nodeLabel{color:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ .statediagram-cluster rect.outer{rx:5px;ry:5px;}#chatgpt-mermaid-\_r_23g\_ .statediagram-state .divider{stroke:rgb(83, 154, 248);}#chatgpt-mermaid-\_r_23g\_ .statediagram-state .title-state{rx:5px;ry:5px;}#chatgpt-mermaid-\_r_23g\_ .statediagram-cluster.statediagram-cluster .inner{fill:transparent;}#chatgpt-mermaid-\_r_23g\_ .statediagram-cluster.statediagram-cluster-alt .inner{fill:rgba(255, 255, 255, 0.9607843137254902);}#chatgpt-mermaid-\_r_23g\_ .statediagram-cluster .inner{rx:0;ry:0;}#chatgpt-mermaid-\_r_23g\_ .statediagram-state rect.basic{rx:5px;ry:5px;}#chatgpt-mermaid-\_r_23g\_ .statediagram-state rect.divider{stroke-dasharray:10,10;fill:rgba(255, 255, 255, 0.9607843137254902);}#chatgpt-mermaid-\_r_23g\_ .note-edge{stroke-dasharray:5;}#chatgpt-mermaid-\_r_23g\_ .statediagram-note rect{fill:rgba(255, 255, 255, 0.9607843137254902);stroke:rgb(107, 198, 127);stroke-width:1px;rx:0;ry:0;}#chatgpt-mermaid-\_r_23g\_ .statediagram-note rect{fill:rgba(255, 255, 255, 0.9607843137254902);stroke:rgb(107, 198, 127);stroke-width:1px;rx:0;ry:0;}#chatgpt-mermaid-\_r_23g\_ .statediagram-note text{fill:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ .statediagram-note .nodeLabel{color:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ .statediagram .edgeLabel{color:red;}#chatgpt-mermaid-\_r_23g\_ [id$="-dependencyStart"],#chatgpt-mermaid-\_r_23g\_ [id$="-dependencyEnd"]{fill:rgba(26, 28, 30, 0.49411764705882355);stroke:rgba(26, 28, 30, 0.49411764705882355);stroke-width:1;}#chatgpt-mermaid-\_r_23g\_ .statediagramTitleText{text-anchor:middle;font-size:18px;fill:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].statediagram-cluster rect{fill:rgb(224, 237, 254);stroke:url(#chatgpt-mermaid-\_r_23g\_-gradient);stroke-width:1;}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].statediagram-cluster rect.outer{rx:5px;ry:5px;filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23g\_ .node .neo-node{stroke:rgb(83, 154, 248);}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_23g\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_23g\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].node .neo-line path{stroke:rgb(83, 154, 248);filter:none;}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_23g\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_23g\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23g\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_23g\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23g\_ :root{--mermaid-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}InvitationActifExpireSuspenduDesactiveCompte activéInvitation expiréeSuspensionRéactivationDépart employéDésactivation
+
+Un compte désactivé ne devra plus permettre de se connecter, même si l'utilisateur possède encore son ancien mot de passe.
+
+Les données historiques de l'employé seront conservées conformément aux obligations de conservation applicables. Les rapports, validations et opérations financières resteront associés à son identité historique.
+
+## **5. Gestion des mots de passe et sécurité personnelle**
+
+Chaque utilisateur aura son propre espace de sécurité.
+
+| Fonction                                     | Utilisateur | Super Admin              |
+| -------------------------------------------- | ----------- | ------------------------ |
+| Changer son mot de passe                     | Oui         | Oui                      |
+| Réinitialiser son mot de passe               | Oui         | Déclencher               |
+| Consulter son historique de connexion        | Oui         | Oui                      |
+| Activer la MFA                               | Oui         | Configurer les exigences |
+| Voir les mots de passe des autres            | Non         | Non                      |
+| Suspendre un compte                          | Non         | Oui                      |
+| Révoquer les sessions d'un autre utilisateur | Non         | Oui                      |
+
+Les mots de passe seront gérés par Supabase Auth, avec stockage sécurisé sous forme de hachage et non en clair.
+
+Les utilisateurs pourront :
+
+1. Modifier leur mot de passe depuis leur profil.
+2. Utiliser une procédure de récupération par e-mail.
+3. Révoquer leurs propres sessions.
+4. Consulter les connexions récentes.
+5. Activer une authentification multifacteur.
+
+Le Super Administrateur pourra déclencher une réinitialisation et révoquer des sessions, mais jamais consulter le mot de passe existant.
+
+## **6. Modifications définitives de la base de données**
+
+Le modèle de données initial sera complété par les tables suivantes :
+
+| Table PostgreSQL         | Description                           |
+| ------------------------ | ------------------------------------- |
+| `user_profiles`          | Profils des utilisateurs              |
+| `roles`                  | Rôles prédéfinis et personnalisés     |
+| `permissions`            | Catalogue des permissions             |
+| `role_permissions`       | Permissions associées aux rôles       |
+| `user_roles`             | Rôles attribués aux utilisateurs      |
+| `user_projects`          | Affectations aux projets              |
+| `invitations`            | Invitations et activation des comptes |
+| `account_status_history` | Historique des statuts                |
+| `login_history`          | Historique des connexions             |
+| `audit_logs`             | Journal des opérations sensibles      |
+| `security_settings`      | Configuration de sécurité             |
+| `admin_bootstrap`        | État de l'initialisation initiale     |
+
+### **Relations principales**
+
+\#chatgpt-mermaid-\_r_23n\_{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;fill:rgb(26, 28, 31);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_23n\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_23n\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_23n\_ .error-icon{fill:rgba(255, 255, 255, 0.9607843137254902);}#chatgpt-mermaid-\_r_23n\_ .error-text{fill:rgb(26, 28, 31);stroke:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23n\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_23n\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_23n\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_23n\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_23n\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_23n\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_23n\_ .marker{fill:rgba(26, 28, 30, 0.49411764705882355);stroke:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23n\_ .marker.cross{stroke:rgba(26, 28, 30, 0.49411764705882355);}#chatgpt-mermaid-\_r_23n\_ svg{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;}#chatgpt-mermaid-\_r_23n\_ p{margin:0;}#chatgpt-mermaid-\_r_23n\_ .entityBox{fill:rgb(224, 237, 254);stroke:rgb(83, 154, 248);}#chatgpt-mermaid-\_r_23n\_ .relationshipLabelBox{fill:rgba(255, 255, 255, 0.9607843137254902);opacity:0.7;background-color:rgba(255, 255, 255, 0.9607843137254902);}#chatgpt-mermaid-\_r_23n\_ .relationshipLabelBox rect{opacity:0.5;}#chatgpt-mermaid-\_r_23n\_ .labelBkg{background-color:rgba(255, 255, 255, 0.5);}#chatgpt-mermaid-\_r_23n\_ .edgeLabel{background-color:rgb(255, 255, 255);}#chatgpt-mermaid-\_r_23n\_ .edgeLabel .label rect{fill:rgb(255, 255, 255);}#chatgpt-mermaid-\_r_23n\_ .edgeLabel .label text{fill:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23n\_ .edgeLabel .label{fill:rgb(83, 154, 248);font-size:14px;}#chatgpt-mermaid-\_r_23n\_ .label{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:rgb(26, 28, 31);}#chatgpt-mermaid-\_r_23n\_ .edge-pattern-dashed{stroke-dasharray:8,8;}#chatgpt-mermaid-\_r_23n\_ .node rect,#chatgpt-mermaid-\_r_23n\_ .node circle,#chatgpt-mermaid-\_r_23n\_ .node ellipse,#chatgpt-mermaid-\_r_23n\_ .node polygon{fill:rgb(224, 237, 254);stroke:rgb(83, 154, 248);stroke-width:1px;}#chatgpt-mermaid-\_r_23n\_ .relationshipLine{stroke:rgba(26, 28, 30, 0.49411764705882355);stroke-width:1px;fill:none;}#chatgpt-mermaid-\_r_23n\_ .marker{fill:none!important;stroke:rgba(26, 28, 30, 0.49411764705882355)!important;stroke-width:1;}#chatgpt-mermaid-\_r_23n\_ [data-look=neo].labelBkg{background-color:rgba(255, 255, 255, 0.5);}#chatgpt-mermaid-\_r_23n\_ .node .neo-node{stroke:rgb(83, 154, 248);}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_23n\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_23n\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].node .neo-line path{stroke:rgb(83, 154, 248);filter:none;}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_23n\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_23n\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23n\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_23n\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_23n\_ :root{--mermaid-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}USER_PROFILESUSER_ROLESROLESROLE_PERMISSIONSPERMISSIONSUSER_PROJECTSPROJECTSAUDIT_LOGSLOGIN_HISTORYINVITATIONSreceivesassignedcontainsdefinesassignedincludesgeneratesrecordsreceives
+
+Les comptes, rôles et permissions devront être gérés indépendamment des données métier. Cette séparation permettra de modifier l'organisation de l'entreprise sans devoir modifier le code source.
+
+## **7. Architecture de sécurité des autorisations**
+
+L'application utilisera trois niveaux de contrôle complémentaires :
+
+**Niveau 1 – Authentification**
+
+Vérification de l'identité de l'utilisateur avec Supabase Auth.
+
+**Niveau 2 – Autorisations**
+
+Vérification du rôle et des permissions attribuées.
+
+**Niveau 3 – Périmètre d'accès**
+
+Vérification des projets, chantiers et ressources auxquels l'utilisateur est affecté.
+
+Exemple :
+
+Un technicien peut disposer de la permission `daily_reports.create`, mais ne pourra créer des rapports que pour les chantiers auxquels il est affecté.
+
+Les permissions devront être vérifiées dans les politiques PostgreSQL RLS et les fonctions backend. L'application Flutter ou Next.js ne pourra jamais accorder elle-même un droit d'accès.
+
+Les opérations d'administration sensibles passeront par des fonctions serveur utilisant les privilèges appropriés. Les clés privilégiées de Supabase ne seront jamais exposées dans les applications clientes.
+
+## **8. Journalisation et traçabilité**
+
+Le journal d'audit devra enregistrer au minimum :
+
+- Qui a effectué l'opération.
+- Quelle opération a été réalisée.
+- Sur quel utilisateur ou objet.
+- À quelle date et heure.
+- Depuis quelle session.
+- Quel était l'état précédent.
+- Quel est le nouvel état.
+- Si l'opération a été autorisée ou refusée.
+
+Exemple :
+
+| Date       | Administrateur | Opération                      |
+| ---------- | -------------- | ------------------------------ |
+| 30/11/2026 | Super Admin    | Création d'un ingénieur        |
+| 30/11/2026 | Super Admin    | Attribution du rôle Ingénieur  |
+| 30/11/2026 | Super Admin    | Affectation au chantier Douala |
+| 01/12/2026 | Super Admin    | Suspension d'un compte         |
+| 01/12/2026 | Ingénieur      | Publication d'un plan          |
+
+Les journaux sensibles seront protégés contre la modification et la suppression par les utilisateurs ordinaires.
+
+## **9. Critères de réception supplémentaires**
+
+Les tests suivants seront obligatoires avant la mise en production.
+
+| Test                                                  | Résultat attendu                          |
+| ----------------------------------------------------- | ----------------------------------------- |
+| Initialisation Bootstrap                              | Un seul Super Admin initial est créé      |
+| Deuxième tentative Bootstrap                          | Refusée                                   |
+| Création d'un utilisateur                             | Réussie par le Super Admin                |
+| Attribution d'un rôle                                 | Permissions correctement appliquées       |
+| Création d'un rôle personnalisé                       | Fonctionnelle                             |
+| DG tente de créer un utilisateur                      | Accès refusé                              |
+| DG tente de modifier un rôle                          | Accès refusé                              |
+| Technicien tente d'accéder à un chantier non attribué | Accès refusé                              |
+| Utilisateur change son mot de passe                   | Réussite après vérification               |
+| Super Admin réinitialise un compte                    | Lien sécurisé envoyé                      |
+| Compte suspendu tente de se connecter                 | Accès refusé                              |
+| Permission modifiée                                   | Droits actualisés côté serveur            |
+| Départ d'un employé                                   | Sessions révoquées et historique conservé |
+| Opération administrative                              | Trace d'audit créée                       |
+
+## **10. Roadmap actualisée**
+
+Le module d'administration des utilisateurs sera développé dès les premières semaines, avant les modules métier.
+
+| Phase | Développement                                     |
+| ----- | ------------------------------------------------- |
+| 1     | Bootstrap, Super Admin, authentification et rôles |
+| 2     | Profils utilisateurs, permissions et affectations |
+| 3     | Clients, projets et chantiers                     |
+| 4     | Plans électriques et rapports journaliers         |
+| 5     | Stocks, achats et ressources humaines             |
+| 6     | Finances et comptabilité intégrées                |
+| 7     | Qualité, maintenance et conformité                |
+| 8     | IA, tableaux de bord et automatisations           |
+| 9     | Tests, sécurité, déploiement et formation         |
+
+# **11. Cahier des charges consolidé : état du projet**
+
+**GFN ENERGIES MANAGER**
+
+Spécification v1.1
+
+# **ERP métier intégré**
+
+Gestion technique, opérationnelle, administrative et financière de GFN ENERGIES SARL.
+
+**Périmètre fonctionnel**
+
+Utilisateurs et rôles
+
+Projets et chantiers
+
+Plans techniques
+
+Rapports journaliers
+
+Stocks et achats
+
+Comptabilité
+
+Finances
+
+Qualité et conformité
+
+Maintenance
+
+Planification
+
+Intelligence artificielle
+
+Analyses et statistiques
+
+**Gouvernance**
+
+**Super Administrateur**
+
+Gestion exclusive des comptes et autorisations.
+
+**Directeur Général**
+
+Pilotage global de l'entreprise sans administration des comptes.
+
+**Utilisateurs métier**
+
+Accès déterminés par les rôles, permissions et affectations.
+
+**Principes non négociables**
+
+- Séparation entre administration technique et direction métier.
+- Rôles personnalisables.
+- Permissions granulaires.
+- Fonctionnement hors connexion sur le terrain.
+- Traçabilité de toutes les opérations sensibles.
+- Sécurité des données financières et techniques.
+- Propriété du code et des données par GFN ENERGIES SARL.
+
+## **12. Prochaine étape : conception technique exécutable**
+
+Je recommande maintenant de passer à la réalisation de trois livrables techniques, dans cet ordre :
+
+1. **Maquettes UI/UX complètes :** tous les écrans du Super Administrateur, du Directeur Général, des ingénieurs, chefs de chantier, techniciens et comptables.
+2. **Schéma SQL PostgreSQL complet :** tables, relations, index, contraintes, rôles, permissions, politiques RLS et données initiales.
+3. **Architecture du projet Flutter + Next.js :** dossiers, composants, navigation, authentification, services API, synchronisation hors ligne et conventions de développement.
+
+Une attention particulière devra être portée au premier livrable technique : le système d'administration et de permissions. Il constitue le socle de sécurité de toute l'application.
+
+**Ma recommandation :** avant de développer les écrans métier, il faut pouvoir se connecter avec le Super Administrateur, créer un utilisateur, lui attribuer un rôle personnalisé, lui affecter un chantier et vérifier que ses accès sont effectivement limités. Si ce scénario fonctionne parfaitement, nous aurons une base solide pour construire le reste de GFN ENERGIES MANAGER.

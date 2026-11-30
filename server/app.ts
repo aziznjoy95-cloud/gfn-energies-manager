@@ -1,0 +1,3151 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import { createId, seedDemoTeamAndOperations } from './db';
+import {
+  generateOpaqueToken,
+  generateTotpSecret,
+  hashPassword,
+  hashToken,
+  signSessionId,
+  verifyPassword,
+  verifySignedSessionToken,
+  verifyTotpCode,
+} from './crypto';
+import {
+  buildPreviewUser,
+  canAssignRole,
+  canUserAuthenticate,
+  DG_ROLE_CODE,
+  evaluateAccess,
+  isValidStatusTransition,
+  SUPER_ADMIN_ROLE_CODE,
+  type AccessRequirement,
+} from './rbac';
+import type {
+  AccountStatus,
+  AuthenticatedSessionUser,
+  Permission,
+  RoleViewPreviewInfo,
+  UserRoleSummary,
+} from '../src/shared/types';
+import {
+  canRoleAuthorDocType,
+  canRoleValidateDocType,
+  DOC_MATRIX_BY_TYPE,
+  isValidCompanyDocType,
+} from '../src/shared/documentMatrix';
+import {
+  buildPlanObjectKey,
+  buildSamplePlanPdfBuffer,
+  createCloudStorageDriver,
+  MAX_PDF_BYTES,
+  validatePdfUpload,
+} from './cloudStorage';
+
+declare global {
+  namespace Express {
+    interface Request {
+      authUser?: AuthenticatedSessionUser;
+      effectiveUser?: AuthenticatedSessionUser;
+      previewInfo?: RoleViewPreviewInfo;
+    }
+  }
+}
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || '127.0.0.1';
+}
+
+function getSecuritySettingsRow(db: DatabaseSync) {
+  return db.prepare('SELECT * FROM security_settings WHERE id = ?').get('default') as {
+    id: string;
+    require_mfa_admins: number;
+    require_mfa_all: number;
+    min_password_length: number;
+    session_timeout_minutes: number;
+    max_failed_logins: number;
+    offline_sync_retention_days: number;
+    updated_by: string | null;
+    updated_at: string;
+  };
+}
+
+function writeAuditLog(
+  db: DatabaseSync,
+  params: {
+    actor: AuthenticatedSessionUser | null;
+    previewInfo?: RoleViewPreviewInfo | null;
+    actorNameFallback?: string;
+    actorRoleFallback?: string;
+    action: string;
+    targetType: string;
+    targetId?: string | null;
+    targetLabel: string;
+    previousState?: unknown;
+    newState?: unknown;
+    outcome: 'ALLOWED' | 'DENIED';
+    reason?: string | null;
+  },
+): void {
+  const now = new Date().toISOString();
+  const baseRole =
+    params.actor?.roles.map((r) => r.name).join(', ') || params.actorRoleFallback || 'Anonyme';
+  const actorRole = params.previewInfo
+    ? `${baseRole} (vue : ${params.previewInfo.role_name})`
+    : baseRole;
+  db.prepare(
+    `INSERT INTO audit_logs (id, actor_id, actor_name, actor_role, action, target_type, target_id, target_label, session_id, previous_state, new_state, outcome, reason, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    createId('aud'),
+    params.actor?.id ?? null,
+    params.actor?.full_name ?? params.actorNameFallback ?? 'Système',
+    actorRole,
+    params.action,
+    params.targetType,
+    params.targetId ?? null,
+    params.targetLabel,
+    params.actor?.session_id ?? null,
+    params.previousState !== undefined ? JSON.stringify(params.previousState) : null,
+    params.newState !== undefined ? JSON.stringify(params.newState) : null,
+    params.outcome,
+    params.reason ?? null,
+    now,
+  );
+}
+
+function hydrateSessionUser(
+  db: DatabaseSync,
+  userId: string,
+  sessionId: string,
+): AuthenticatedSessionUser | null {
+  const userRow = db
+    .prepare(
+      'SELECT id, full_name, email, phone, department, status, mfa_enabled, must_change_password FROM user_profiles WHERE id = ?',
+    )
+    .get(userId) as
+    | {
+        id: string;
+        full_name: string;
+        email: string;
+        phone: string;
+        department: string;
+        status: AccountStatus;
+        mfa_enabled: number;
+        must_change_password: number;
+      }
+    | undefined;
+
+  if (!userRow) return null;
+
+  const roles = db
+    .prepare(
+      `SELECT r.id, r.code, r.name
+       FROM roles r
+       INNER JOIN user_roles ur ON ur.role_id = r.id
+       WHERE ur.user_id = ?`,
+    )
+    .all(userId) as unknown as UserRoleSummary[];
+
+  const rawPerms = db
+    .prepare(
+      `SELECT DISTINCT p.id, p.code, p.module, p.action, p.resource, p.scope, p.requires_approval, p.label_fr
+       FROM permissions p
+       INNER JOIN role_permissions rp ON rp.permission_id = p.id
+       INNER JOIN user_roles ur ON ur.role_id = rp.role_id
+       WHERE ur.user_id = ?`,
+    )
+    .all(userId) as unknown as Array<
+    Omit<Permission, 'requires_approval'> & { requires_approval: number }
+  >;
+
+  const permissions: Permission[] = rawPerms.map((p) => ({
+    ...p,
+    requires_approval: Boolean(p.requires_approval),
+  }));
+
+  const projRows = db
+    .prepare('SELECT project_id FROM user_projects WHERE user_id = ?')
+    .all(userId) as unknown as Array<{ project_id: string }>;
+
+  const is_super_admin = roles.some((r) => r.code === SUPER_ADMIN_ROLE_CODE);
+  const is_dg = roles.some((r) => r.code === DG_ROLE_CODE);
+
+  return {
+    id: userRow.id,
+    full_name: userRow.full_name,
+    email: userRow.email,
+    phone: userRow.phone,
+    department: userRow.department,
+    status: userRow.status,
+    mfa_enabled: Boolean(userRow.mfa_enabled),
+    must_change_password: Boolean(userRow.must_change_password),
+    roles,
+    permissions,
+    assigned_project_ids: projRows.map((p) => p.project_id),
+    is_super_admin,
+    is_dg,
+    session_id: sessionId,
+  };
+}
+
+export function createApp(db: DatabaseSync) {
+  const app = express();
+  app.use(express.json({ limit: '22mb' }));
+
+  const dbList = db.prepare('PRAGMA database_list').all() as Array<{ name: string; file: string }>;
+  const isMemoryDb = !dbList[0]?.file;
+  const cloudStorage = createCloudStorageDriver({ inMemoryOnly: isMemoryDb });
+
+  function canRoleManageCloudPlans(evalUser: AuthenticatedSessionUser): boolean {
+    if (evalUser.is_super_admin) return true;
+    const codes = new Set(evalUser.roles.map((r) => r.code));
+    return codes.has('ingenieur') || codes.has('chef_chantier');
+  }
+
+  const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentification requise.' });
+      return;
+    }
+    const rawToken = authHeader.slice(7).trim();
+    const sessionId = verifySignedSessionToken(rawToken);
+    if (!sessionId) {
+      res.status(401).json({ error: 'Jeton de session invalide.' });
+      return;
+    }
+
+    const sessionRow = db
+      .prepare('SELECT * FROM user_sessions WHERE id = ?')
+      .get(sessionId) as
+      | {
+          id: string;
+          user_id: string;
+          is_revoked: number;
+          expires_at: string;
+        }
+      | undefined;
+
+    if (!sessionRow || sessionRow.is_revoked === 1) {
+      res.status(401).json({ error: 'Session révoquée ou expirée.' });
+      return;
+    }
+    if (new Date(sessionRow.expires_at).getTime() <= Date.now()) {
+      res.status(401).json({ error: 'Session expirée. Veuillez vous reconnecter.' });
+      return;
+    }
+
+    const user = hydrateSessionUser(db, sessionRow.user_id, sessionId);
+    if (!user || user.status !== 'active') {
+      res.status(401).json({ error: 'Compte inactif ou suspendu.' });
+      return;
+    }
+
+    db.prepare('UPDATE user_sessions SET last_seen_at = ? WHERE id = ?').run(
+      new Date().toISOString(),
+      sessionId,
+    );
+    req.authUser = user;
+    req.effectiveUser = user;
+
+    const rawPreviewRoleId = req.headers['x-preview-role-id'];
+    const previewRoleId = typeof rawPreviewRoleId === 'string' ? rawPreviewRoleId.trim() : '';
+    const rawPreviewUserId = req.headers['x-preview-user-id'];
+    const previewUserId = typeof rawPreviewUserId === 'string' ? rawPreviewUserId.trim() : '';
+
+    if (previewRoleId) {
+      if (!user.is_super_admin || user.is_dg) {
+        writeAuditLog(db, {
+          actor: user,
+          action: 'ROLE_VIEW_IMPERSONATION_ATTEMPT',
+          targetType: 'roles',
+          targetId: previewRoleId,
+          targetLabel: previewRoleId,
+          outcome: 'DENIED',
+          reason: 'Tentative non autorisée d\'inspection de vue d\'un autre rôle.',
+        });
+        res.status(403).json({
+          error: 'Seul le Super Administrateur peut inspecter les vues des autres rôles.',
+        });
+        return;
+      }
+
+      const roleRow = db
+        .prepare('SELECT id, code, name FROM roles WHERE id = ?')
+        .get(previewRoleId) as { id: string; code: string; name: string } | undefined;
+
+      if (!roleRow) {
+        res.status(404).json({ error: 'Rôle inspecté introuvable.' });
+        return;
+      }
+
+      const roleRawPerms = db
+        .prepare(
+          `SELECT p.id, p.code, p.module, p.action, p.resource, p.scope, p.requires_approval, p.label_fr
+           FROM permissions p
+           INNER JOIN role_permissions rp ON rp.permission_id = p.id
+           WHERE rp.role_id = ?`,
+        )
+        .all(roleRow.id) as unknown as Array<
+        Omit<Permission, 'requires_approval'> & { requires_approval: number }
+      >;
+
+      const rolePerms: Permission[] = roleRawPerms.map((p) => ({
+        ...p,
+        requires_approval: Boolean(p.requires_approval),
+      }));
+
+      let assignedProjectIds: string[] = [];
+      let scopedUserName: string | null = null;
+      let resolvedScopedUserId: string | null = null;
+
+      if (previewUserId === '__none__') {
+        assignedProjectIds = [];
+        resolvedScopedUserId = '__none__';
+        scopedUserName = 'Aucun chantier affecté';
+      } else if (previewUserId) {
+        const scopedUser = db
+          .prepare('SELECT id, full_name FROM user_profiles WHERE id = ?')
+          .get(previewUserId) as { id: string; full_name: string } | undefined;
+        if (!scopedUser) {
+          res.status(404).json({ error: 'Collaborateur de périmètre introuvable.' });
+          return;
+        }
+        const scopedProjs = db
+          .prepare('SELECT project_id FROM user_projects WHERE user_id = ?')
+          .all(scopedUser.id) as unknown as Array<{ project_id: string }>;
+        assignedProjectIds = scopedProjs.map((p) => p.project_id);
+        resolvedScopedUserId = scopedUser.id;
+        scopedUserName = scopedUser.full_name;
+      } else {
+        const allProjs = db
+          .prepare('SELECT id FROM projects')
+          .all() as unknown as Array<{ id: string }>;
+        assignedProjectIds = allProjs.map((p) => p.id);
+      }
+
+      const built = buildPreviewUser(user, {
+        role: roleRow,
+        permissions: rolePerms,
+        assignedProjectIds,
+      });
+
+      if (!built.allowed || !built.effectiveUser) {
+        res.status(400).json({ error: built.reason ?? 'Mode aperçu invalide.' });
+        return;
+      }
+
+      req.effectiveUser = built.effectiveUser;
+      req.previewInfo = {
+        role_id: roleRow.id,
+        role_code: roleRow.code,
+        role_name: roleRow.name,
+        scoped_user_id: resolvedScopedUserId,
+        scoped_user_name: scopedUserName,
+      };
+    }
+
+    next();
+  };
+
+  function enforceAccess(
+    req: Request,
+    res: Response,
+    reqSpec: AccessRequirement,
+    auditMeta?: { action: string; targetType: string; targetId?: string | null; targetLabel: string },
+  ): boolean {
+    const evalUser = req.effectiveUser ?? req.authUser ?? null;
+    const result = evaluateAccess(evalUser, reqSpec);
+    if (!result.allowed) {
+      writeAuditLog(db, {
+        actor: req.authUser ?? null,
+        previewInfo: req.previewInfo ?? null,
+        action: auditMeta?.action ?? `${reqSpec.module.toUpperCase()}_${reqSpec.action.toUpperCase()}`,
+        targetType: auditMeta?.targetType ?? reqSpec.module,
+        targetId: auditMeta?.targetId ?? reqSpec.projectId ?? null,
+        targetLabel: auditMeta?.targetLabel ?? reqSpec.module,
+        outcome: 'DENIED',
+        reason: result.reason,
+      });
+      res.status(403).json({ error: result.reason ?? 'Accès refusé.' });
+      return false;
+    }
+    return true;
+  }
+
+  // =========================================================================
+  // 1. BOOTSTRAP INITIAL SUPER ADMIN (Section 2.3)
+  // =========================================================================
+  app.get('/api/bootstrap/status', (_req, res) => {
+    const row = db
+      .prepare('SELECT is_completed, bootstrapped_at FROM admin_bootstrap WHERE id = ?')
+      .get('singleton') as { is_completed: number; bootstrapped_at: string | null };
+    const sec = getSecuritySettingsRow(db);
+    res.json({
+      is_completed: Boolean(row?.is_completed),
+      bootstrapped_at: row?.bootstrapped_at ?? null,
+      min_password_length: sec.min_password_length,
+    });
+  });
+
+  app.post('/api/bootstrap', (req, res) => {
+    const { full_name, email, password, enable_mfa, seed_demo_team, demo_team_password } =
+      req.body ?? {};
+    const sec = getSecuritySettingsRow(db);
+
+    const bootstrapState = db
+      .prepare('SELECT is_completed FROM admin_bootstrap WHERE id = ?')
+      .get('singleton') as { is_completed: number };
+
+    if (bootstrapState?.is_completed === 1) {
+      writeAuditLog(db, {
+        actor: null,
+        actorNameFallback: String(email || 'Inconnu'),
+        actorRoleFallback: 'Tentative Bootstrap',
+        action: 'BOOTSTRAP_SECOND_ATTEMPT',
+        targetType: 'admin_bootstrap',
+        targetId: 'singleton',
+        targetLabel: 'Script Bootstrap Super Administrateur',
+        outcome: 'DENIED',
+        reason: 'Le Super Administrateur initial existe déjà. Deuxième tentative refusée.',
+      });
+      res.status(409).json({
+        error:
+          'Le Bootstrap initial a déjà été exécuté et verrouillé. Un seul Super Administrateur est autorisé.',
+      });
+      return;
+    }
+
+    const cleanName = String(full_name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const rawPassword = String(password || '');
+
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Le nom complet du Super Administrateur est requis.' });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Adresse e-mail professionnelle invalide.' });
+      return;
+    }
+    if (rawPassword.length < sec.min_password_length) {
+      res.status(400).json({
+        error: `Le mot de passe doit contenir au moins ${sec.min_password_length} caractères.`,
+      });
+      return;
+    }
+    if (seed_demo_team && String(demo_team_password || '').length < sec.min_password_length) {
+      res.status(400).json({
+        error: `Le mot de passe initial de l'équipe métier doit contenir au moins ${sec.min_password_length} caractères.`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const superAdminId = createId('usr');
+    const sessionId = createId('sess');
+    const expiresAt = new Date(Date.now() + sec.session_timeout_minutes * 60_000).toISOString();
+    const mfaSecret = enable_mfa ? generateTotpSecret() : null;
+    const passwordHash = hashPassword(rawPassword);
+
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const checkAgain = db
+        .prepare('SELECT is_completed FROM admin_bootstrap WHERE id = ?')
+        .get('singleton') as { is_completed: number };
+      if (checkAgain.is_completed === 1) {
+        db.exec('ROLLBACK');
+        res.status(409).json({ error: 'Bootstrap déjà verrouillé.' });
+        return;
+      }
+
+      db.prepare(
+        `INSERT INTO user_profiles (id, full_name, email, phone, department, password_hash, status, mfa_enabled, mfa_secret, must_change_password, created_at, updated_at)
+         VALUES (?, ?, ?, '+237 699 00 00 00', 'Administration Système', ?, 'active', ?, ?, 0, ?, ?)`,
+      ).run(superAdminId, cleanName, cleanEmail, passwordHash, enable_mfa ? 1 : 0, mfaSecret, now, now);
+
+      db.prepare(
+        'INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)',
+      ).run(superAdminId, 'role_super_admin', superAdminId, now);
+
+      db.prepare(
+        `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
+         VALUES (?, ?, NULL, 'active', 'Bootstrap initial sécurisé', ?, ?)`,
+      ).run(createId('st'), superAdminId, superAdminId, now);
+
+      db.prepare(
+        `UPDATE admin_bootstrap SET is_completed = 1, super_admin_id = ?, bootstrapped_at = ?, operator_note = ? WHERE id = 'singleton'`,
+      ).run(superAdminId, now, `Initialisé par ${cleanEmail}`);
+
+      if (seed_demo_team) {
+        const teamHash = hashPassword(String(demo_team_password));
+        seedDemoTeamAndOperations(db, superAdminId, teamHash);
+      }
+
+      db.prepare(
+        `INSERT INTO user_sessions (id, user_id, user_agent, ip_address, is_revoked, created_at, last_seen_at, expires_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+      ).run(
+        sessionId,
+        superAdminId,
+        String(req.headers['user-agent'] || 'Navigateur Web'),
+        getClientIp(req),
+        now,
+        now,
+        expiresAt,
+      );
+
+      db.prepare(
+        `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+         VALUES (?, ?, ?, 'SUCCESS', 'Première connexion après Bootstrap', ?, ?, ?)`,
+      ).run(
+        createId('log'),
+        superAdminId,
+        cleanEmail,
+        getClientIp(req),
+        String(req.headers['user-agent'] || 'Navigateur Web'),
+        now,
+      );
+
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur lors du bootstrap.' });
+      return;
+    }
+
+    const hydratedUser = hydrateSessionUser(db, superAdminId, sessionId);
+    writeAuditLog(db, {
+      actor: hydratedUser,
+      action: 'BOOTSTRAP_INIT',
+      targetType: 'user_profiles',
+      targetId: superAdminId,
+      targetLabel: `${cleanName} (${cleanEmail})`,
+      previousState: { is_completed: false },
+      newState: { is_completed: true, super_admin_id: superAdminId, mfa_enabled: Boolean(enable_mfa) },
+      outcome: 'ALLOWED',
+      reason: 'Création unique du Super Administrateur et verrouillage du script de Bootstrap.',
+    });
+
+    res.status(201).json({
+      token: signSessionId(sessionId),
+      user: hydratedUser,
+      mfa_secret: mfaSecret,
+    });
+  });
+
+  // =========================================================================
+  // 2. AUTHENTIFICATION, INVITATIONS & SESSIONS
+  // =========================================================================
+  app.post('/api/auth/login', (req, res) => {
+    const { email, password, totp_code } = req.body ?? {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const rawPassword = String(password || '');
+    const ip = getClientIp(req);
+    const ua = String(req.headers['user-agent'] || 'Navigateur Web');
+    const now = new Date().toISOString();
+    const sec = getSecuritySettingsRow(db);
+
+    if (!cleanEmail || !rawPassword) {
+      res.status(400).json({ error: 'E-mail et mot de passe requis.' });
+      return;
+    }
+
+    const userRow = db
+      .prepare('SELECT * FROM user_profiles WHERE LOWER(email) = ?')
+      .get(cleanEmail) as
+      | {
+          id: string;
+          full_name: string;
+          email: string;
+          password_hash: string | null;
+          status: AccountStatus;
+          mfa_enabled: number;
+          mfa_secret: string | null;
+          failed_login_attempts: number;
+        }
+      | undefined;
+
+    if (!userRow) {
+      db.prepare(
+        `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+         VALUES (?, NULL, ?, 'FAILED', 'Compte inexistant', ?, ?, ?)`,
+      ).run(createId('log'), cleanEmail, ip, ua, now);
+      res.status(401).json({ error: 'Identifiants incorrects.' });
+      return;
+    }
+
+    const statusCheck = canUserAuthenticate(userRow.status);
+    if (!statusCheck.allowed) {
+      db.prepare(
+        `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+         VALUES (?, ?, ?, 'FAILED', ?, ?, ?, ?)`,
+      ).run(createId('log'), userRow.id, cleanEmail, statusCheck.reason ?? 'Compte bloqué', ip, ua, now);
+      res.status(403).json({ error: statusCheck.reason });
+      return;
+    }
+
+    if (!userRow.password_hash || !verifyPassword(rawPassword, userRow.password_hash)) {
+      const nextFails = (userRow.failed_login_attempts || 0) + 1;
+      db.prepare('UPDATE user_profiles SET failed_login_attempts = ?, updated_at = ? WHERE id = ?').run(
+        nextFails,
+        now,
+        userRow.id,
+      );
+      db.prepare(
+        `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+         VALUES (?, ?, ?, 'FAILED', 'Mot de passe incorrect', ?, ?, ?)`,
+      ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
+      res.status(401).json({ error: 'Identifiants incorrects.' });
+      return;
+    }
+
+    // Check MFA if enabled
+    if (userRow.mfa_enabled === 1 && userRow.mfa_secret) {
+      if (!totp_code) {
+        db.prepare(
+          `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+           VALUES (?, ?, ?, 'MFA_REQUIRED', 'Code MFA requis', ?, ?, ?)`,
+        ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
+        res.json({ mfa_required: true });
+        return;
+      }
+      if (!verifyTotpCode(userRow.mfa_secret, String(totp_code))) {
+        db.prepare(
+          `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+           VALUES (?, ?, ?, 'FAILED', 'Code MFA invalide', ?, ?, ?)`,
+        ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
+        res.status(401).json({ error: 'Code d\'authentification multifacteur (MFA) invalide.' });
+        return;
+      }
+    }
+
+    db.prepare('UPDATE user_profiles SET failed_login_attempts = 0, updated_at = ? WHERE id = ?').run(
+      now,
+      userRow.id,
+    );
+
+    const sessionId = createId('sess');
+    const expiresAt = new Date(Date.now() + sec.session_timeout_minutes * 60_000).toISOString();
+
+    db.prepare(
+      `INSERT INTO user_sessions (id, user_id, user_agent, ip_address, is_revoked, created_at, last_seen_at, expires_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(sessionId, userRow.id, ua, ip, now, now, expiresAt);
+
+    db.prepare(
+      `INSERT INTO login_history (id, user_id, email, outcome, reason, ip_address, user_agent, created_at)
+       VALUES (?, ?, ?, 'SUCCESS', 'Connexion réussie', ?, ?, ?)`,
+    ).run(createId('log'), userRow.id, cleanEmail, ip, ua, now);
+
+    const hydratedUser = hydrateSessionUser(db, userRow.id, sessionId);
+    res.json({
+      token: signSessionId(sessionId),
+      user: hydratedUser,
+    });
+  });
+
+  app.post('/api/auth/activate', (req, res) => {
+    const { token, new_password } = req.body ?? {};
+    const rawToken = String(token || '').trim();
+    const pwd = String(new_password || '');
+    const sec = getSecuritySettingsRow(db);
+
+    if (!rawToken) {
+      res.status(400).json({ error: 'Jeton d\'activation ou de réinitialisation manquant.' });
+      return;
+    }
+    if (pwd.length < sec.min_password_length) {
+      res.status(400).json({
+        error: `Le mot de passe doit contenir au moins ${sec.min_password_length} caractères.`,
+      });
+      return;
+    }
+
+    const tokenDigest = hashToken(rawToken);
+    const inv = db
+      .prepare('SELECT * FROM invitations WHERE token_hash = ?')
+      .get(tokenDigest) as
+      | {
+          id: string;
+          user_id: string;
+          email: string;
+          type: string;
+          expires_at: string;
+          used_at: string | null;
+        }
+      | undefined;
+
+    if (!inv || inv.used_at) {
+      res.status(400).json({ error: 'Lien invalide ou déjà utilisé.' });
+      return;
+    }
+    if (new Date(inv.expires_at).getTime() <= Date.now()) {
+      db.prepare("UPDATE user_profiles SET status = 'expired' WHERE id = ? AND status = 'invited'").run(
+        inv.user_id,
+      );
+      res.status(400).json({ error: 'Ce lien a expiré. Demandez un nouveau lien au Super Administrateur.' });
+      return;
+    }
+
+    const userRow = db
+      .prepare('SELECT id, full_name, email, status FROM user_profiles WHERE id = ?')
+      .get(inv.user_id) as { id: string; full_name: string; email: string; status: AccountStatus } | undefined;
+
+    if (!userRow || userRow.status === 'disabled' || userRow.status === 'suspended') {
+      res.status(403).json({ error: 'Compte suspendu ou désactivé.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const pwdHash = hashPassword(pwd);
+    const nextStatus: AccountStatus = userRow.status === 'invited' ? 'active' : userRow.status;
+
+    db.prepare(
+      'UPDATE user_profiles SET password_hash = ?, status = ?, must_change_password = 0, updated_at = ? WHERE id = ?',
+    ).run(pwdHash, nextStatus, now, userRow.id);
+    db.prepare('UPDATE invitations SET used_at = ? WHERE id = ?').run(now, inv.id);
+
+    if (userRow.status !== nextStatus) {
+      db.prepare(
+        `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
+         VALUES (?, ?, ?, ?, 'Activation via lien sécurisé', ?, ?)`,
+      ).run(createId('st'), userRow.id, userRow.status, nextStatus, userRow.id, now);
+    }
+
+    writeAuditLog(db, {
+      actor: null,
+      actorNameFallback: userRow.full_name,
+      actorRoleFallback: 'Utilisateur',
+      action: inv.type === 'password_reset' ? 'PASSWORD_RESET_COMPLETED' : 'ACCOUNT_ACTIVATED',
+      targetType: 'user_profiles',
+      targetId: userRow.id,
+      targetLabel: userRow.email,
+      previousState: { status: userRow.status },
+      newState: { status: nextStatus },
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true, email: userRow.email });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    db.prepare(
+      "UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'Déconnexion utilisateur' WHERE id = ?",
+    ).run(user.session_id);
+    res.json({ success: true });
+  });
+
+  // =========================================================================
+  // 3. ESPACE SÉCURITÉ PERSONNELLE (Section 5)
+  // =========================================================================
+  app.get('/api/me', requireAuth, (req, res) => {
+    res.json({
+      user: req.authUser,
+      effective_user: req.effectiveUser ?? req.authUser,
+      preview: req.previewInfo ?? null,
+    });
+  });
+
+  app.post('/api/admin/role-view-audit', requireAuth, (req, res) => {
+    const actor = req.authUser!;
+    if (!actor.is_super_admin || actor.is_dg) {
+      writeAuditLog(db, {
+        actor,
+        action: 'INSPECT_ROLE_VIEW',
+        targetType: 'roles',
+        targetLabel: String(req.body?.role_name || 'Vue métier'),
+        outcome: 'DENIED',
+        reason: 'Seul le Super Administrateur peut basculer vers la vue des autres rôles.',
+      });
+      res.status(403).json({ error: 'Accès réservé au Super Administrateur.' });
+      return;
+    }
+
+    const { role_id, role_name, scoped_user_name } = req.body ?? {};
+    const entering = Boolean(role_id);
+    writeAuditLog(db, {
+      actor,
+      action: entering ? 'INSPECT_ROLE_VIEW' : 'EXIT_ROLE_VIEW',
+      targetType: 'roles',
+      targetId: role_id ? String(role_id) : 'role_super_admin',
+      targetLabel: entering
+        ? `${String(role_name || role_id)}${scoped_user_name ? ` — ${String(scoped_user_name)}` : ''}`
+        : 'Super Administrateur',
+      outcome: 'ALLOWED',
+      reason: entering
+        ? 'Inspection de la vue et du processus de travail d\'un rôle par le Super Administrateur.'
+        : 'Retour à la console complète Super Administrateur.',
+    });
+    res.json({ success: true });
+  });
+
+  app.post('/api/me/change-password', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    const { current_password, new_password } = req.body ?? {};
+    const sec = getSecuritySettingsRow(db);
+
+    const row = db
+      .prepare('SELECT password_hash FROM user_profiles WHERE id = ?')
+      .get(user.id) as { password_hash: string | null };
+
+    if (!row?.password_hash || !verifyPassword(String(current_password || ''), row.password_hash)) {
+      res.status(400).json({ error: 'Mot de passe actuel incorrect.' });
+      return;
+    }
+    const nextPwd = String(new_password || '');
+    if (nextPwd.length < sec.min_password_length) {
+      res.status(400).json({
+        error: `Le nouveau mot de passe doit contenir au moins ${sec.min_password_length} caractères.`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      'UPDATE user_profiles SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?',
+    ).run(hashPassword(nextPwd), now, user.id);
+
+    writeAuditLog(db, {
+      actor: user,
+      action: 'SELF_PASSWORD_CHANGED',
+      targetType: 'user_profiles',
+      targetId: user.id,
+      targetLabel: user.email,
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true });
+  });
+
+  app.get('/api/me/security', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    const logins = db
+      .prepare('SELECT * FROM login_history WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
+      .all(user.id);
+    const sessions = db
+      .prepare('SELECT * FROM user_sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
+      .all(user.id) as unknown as Array<Record<string, unknown>>;
+
+    res.json({
+      login_history: logins,
+      sessions: sessions.map((s) => ({
+        ...s,
+        is_revoked: Boolean(s.is_revoked),
+        is_current: s.id === user.session_id,
+      })),
+    });
+  });
+
+  app.post('/api/me/sessions/:sessionId/revoke', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    const targetSessionId = String(req.params.sessionId);
+    const owned = db
+      .prepare('SELECT id FROM user_sessions WHERE id = ? AND user_id = ?')
+      .get(targetSessionId, user.id);
+    if (!owned) {
+      res.status(404).json({ error: 'Session introuvable.' });
+      return;
+    }
+    db.prepare(
+      "UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'Révoquée par l\'utilisateur' WHERE id = ?",
+    ).run(targetSessionId);
+    writeAuditLog(db, {
+      actor: user,
+      action: 'SELF_SESSION_REVOKED',
+      targetType: 'user_sessions',
+      targetId: targetSessionId,
+      targetLabel: user.email,
+      outcome: 'ALLOWED',
+    });
+    res.json({ success: true });
+  });
+
+  app.post('/api/me/mfa/setup', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    const secret = generateTotpSecret();
+    db.prepare('UPDATE user_profiles SET mfa_secret = ?, updated_at = ? WHERE id = ?').run(
+      secret,
+      new Date().toISOString(),
+      user.id,
+    );
+    const otpauthUrl = `otpauth://totp/GFN%20ENERGIES:${encodeURIComponent(user.email)}?secret=${secret}&issuer=GFN%20ENERGIES%20MANAGER`;
+    res.json({ secret, otpauth_url: otpauthUrl });
+  });
+
+  app.post('/api/me/mfa/enable', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    const { totp_code } = req.body ?? {};
+    const row = db
+      .prepare('SELECT mfa_secret FROM user_profiles WHERE id = ?')
+      .get(user.id) as { mfa_secret: string | null };
+
+    if (!row?.mfa_secret) {
+      res.status(400).json({ error: 'Veuillez d\'abord générer une clé MFA.' });
+      return;
+    }
+    if (!verifyTotpCode(row.mfa_secret, String(totp_code || ''))) {
+      res.status(400).json({ error: 'Code de vérification TOTP à 6 chiffres invalide.' });
+      return;
+    }
+    db.prepare('UPDATE user_profiles SET mfa_enabled = 1, updated_at = ? WHERE id = ?').run(
+      new Date().toISOString(),
+      user.id,
+    );
+    writeAuditLog(db, {
+      actor: user,
+      action: 'MFA_ENABLED',
+      targetType: 'user_profiles',
+      targetId: user.id,
+      targetLabel: user.email,
+      outcome: 'ALLOWED',
+    });
+    res.json({ success: true });
+  });
+
+  app.post('/api/me/mfa/disable', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    const { current_password } = req.body ?? {};
+    const row = db
+      .prepare('SELECT password_hash FROM user_profiles WHERE id = ?')
+      .get(user.id) as { password_hash: string | null };
+    if (!row?.password_hash || !verifyPassword(String(current_password || ''), row.password_hash)) {
+      res.status(400).json({ error: 'Mot de passe actuel incorrect.' });
+      return;
+    }
+    const sec = getSecuritySettingsRow(db);
+    if (sec.require_mfa_all === 1 || (user.is_super_admin && sec.require_mfa_admins === 1)) {
+      res.status(403).json({
+        error: 'La politique de sécurité de l\'entreprise exige la MFA pour votre compte.',
+      });
+      return;
+    }
+    db.prepare('UPDATE user_profiles SET mfa_enabled = 0, mfa_secret = NULL, updated_at = ? WHERE id = ?').run(
+      new Date().toISOString(),
+      user.id,
+    );
+    writeAuditLog(db, {
+      actor: user,
+      action: 'MFA_DISABLED',
+      targetType: 'user_profiles',
+      targetId: user.id,
+      targetLabel: user.email,
+      outcome: 'ALLOWED',
+    });
+    res.json({ success: true });
+  });
+
+  // =========================================================================
+  // 4. SUPER ADMIN — UTILISATEURS, RÔLES, PERMISSIONS & SÉCURITÉ
+  // =========================================================================
+  app.get('/api/users', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'users', action: 'read' },
+        { action: 'LIST_USERS', targetType: 'user_profiles', targetLabel: 'Annuaire utilisateurs' },
+      )
+    ) {
+      return;
+    }
+
+    const users = db
+      .prepare(
+        'SELECT id, full_name, email, phone, department, status, mfa_enabled, must_change_password, created_at, updated_at FROM user_profiles ORDER BY created_at DESC',
+      )
+      .all() as unknown as Array<Record<string, unknown>>;
+
+    const enriched = users.map((u) => {
+      const roles = db
+        .prepare(
+          `SELECT r.id, r.code, r.name FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?`,
+        )
+        .all(String(u.id));
+      const projects = db
+        .prepare(
+          `SELECT p.id, p.code, p.name, up.site_role FROM projects p INNER JOIN user_projects up ON up.project_id = p.id WHERE up.user_id = ?`,
+        )
+        .all(String(u.id));
+      return {
+        ...u,
+        mfa_enabled: Boolean(u.mfa_enabled),
+        must_change_password: Boolean(u.must_change_password),
+        roles,
+        projects,
+      };
+    });
+
+    res.json({ users: enriched });
+  });
+
+  app.post('/api/users', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'users', action: 'create' },
+        { action: 'CREATE_USER', targetType: 'user_profiles', targetLabel: String(req.body?.email || 'Nouvel utilisateur') },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const { full_name, email, phone, department, role_ids, project_ids, mode, initial_password } =
+      req.body ?? {};
+    const cleanName = String(full_name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const roleIds: string[] = Array.isArray(role_ids) ? role_ids.map(String) : [];
+    const projectIds: string[] = Array.isArray(project_ids) ? project_ids.map(String) : [];
+    const sec = getSecuritySettingsRow(db);
+
+    if (cleanName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Nom complet et e-mail professionnel valide requis.' });
+      return;
+    }
+    if (roleIds.length === 0) {
+      res.status(400).json({ error: 'Veuillez attribuer au moins un rôle.' });
+      return;
+    }
+
+    const existing = db.prepare('SELECT id FROM user_profiles WHERE LOWER(email) = ?').get(cleanEmail);
+    if (existing) {
+      res.status(409).json({ error: 'Un compte avec cette adresse e-mail existe déjà.' });
+      return;
+    }
+
+    const placeholders = roleIds.map(() => '?').join(',');
+    const targetRoles = db
+      .prepare(`SELECT id, code, name FROM roles WHERE id IN (${placeholders})`)
+      .all(...roleIds) as unknown as Array<{ id: string; code: string; name: string }>;
+
+    if (targetRoles.length !== roleIds.length) {
+      res.status(400).json({ error: 'Un ou plusieurs rôles sélectionnés sont introuvables.' });
+      return;
+    }
+
+    const assignGuard = canAssignRole(
+      actor,
+      targetRoles.map((r) => r.code),
+    );
+    if (!assignGuard.allowed) {
+      writeAuditLog(db, {
+        actor,
+        action: 'ASSIGN_PROTECTED_ROLE',
+        targetType: 'user_profiles',
+        targetLabel: cleanEmail,
+        outcome: 'DENIED',
+        reason: assignGuard.reason,
+      });
+      res.status(403).json({ error: assignGuard.reason });
+      return;
+    }
+
+    const isDirect = mode === 'direct';
+    if (isDirect && String(initial_password || '').length < sec.min_password_length) {
+      res.status(400).json({
+        error: `Le mot de passe initial doit contenir au moins ${sec.min_password_length} caractères.`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const userId = createId('usr');
+    const status: AccountStatus = isDirect ? 'active' : 'invited';
+    const pwdHash = isDirect ? hashPassword(String(initial_password)) : null;
+
+    db.prepare(
+      `INSERT INTO user_profiles (id, full_name, email, phone, department, password_hash, status, mfa_enabled, must_change_password, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      userId,
+      cleanName,
+      cleanEmail,
+      String(phone || '').trim(),
+      String(department || '').trim(),
+      pwdHash,
+      status,
+      isDirect ? 1 : 0,
+      now,
+      now,
+    );
+
+    for (const rid of roleIds) {
+      db.prepare('INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)').run(
+        userId,
+        rid,
+        actor.id,
+        now,
+      );
+    }
+
+    for (const pid of projectIds) {
+      db.prepare(
+        'INSERT OR IGNORE INTO user_projects (user_id, project_id, site_role, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(userId, pid, targetRoles[0].name, actor.id, now);
+    }
+
+    db.prepare(
+      `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
+       VALUES (?, ?, NULL, ?, 'Création de compte par Super Administrateur', ?, ?)`,
+    ).run(createId('st'), userId, status, actor.id, now);
+
+    let activationToken: string | null = null;
+    if (!isDirect) {
+      activationToken = generateOpaqueToken();
+      const expiresAt = new Date(Date.now() + 72 * 3600_000).toISOString();
+      db.prepare(
+        `INSERT INTO invitations (id, user_id, email, token_hash, type, expires_at, created_by, created_at)
+         VALUES (?, ?, ?, ?, 'activation', ?, ?, ?)`,
+      ).run(createId('inv'), userId, cleanEmail, hashToken(activationToken), expiresAt, actor.id, now);
+    }
+
+    writeAuditLog(db, {
+      actor,
+      action: 'CREATE_USER',
+      targetType: 'user_profiles',
+      targetId: userId,
+      targetLabel: `${cleanName} (${cleanEmail})`,
+      newState: {
+        status,
+        roles: targetRoles.map((r) => r.name),
+        projects_count: projectIds.length,
+      },
+      outcome: 'ALLOWED',
+    });
+
+    res.status(201).json({
+      user_id: userId,
+      status,
+      activation_token: activationToken,
+    });
+  });
+
+  app.put('/api/users/:id/roles', requireAuth, (req, res) => {
+    const targetUserId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'roles', action: 'admin' },
+        { action: 'UPDATE_USER_ROLES', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const roleIds: string[] = Array.isArray(req.body?.role_ids) ? req.body.role_ids.map(String) : [];
+    if (roleIds.length === 0) {
+      res.status(400).json({ error: 'Au moins un rôle est requis.' });
+      return;
+    }
+
+    const targetUser = db
+      .prepare('SELECT id, full_name, email FROM user_profiles WHERE id = ?')
+      .get(targetUserId) as { id: string; full_name: string; email: string } | undefined;
+    if (!targetUser) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+
+    const currentRoles = db
+      .prepare(
+        'SELECT r.id, r.code, r.name FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?',
+      )
+      .all(targetUserId) as unknown as Array<{ id: string; code: string; name: string }>;
+
+    if (currentRoles.some((r) => r.code === SUPER_ADMIN_ROLE_CODE)) {
+      res.status(403).json({
+        error: 'Le rôle du Super Administrateur fondateur ne peut pas être modifié depuis cette interface.',
+      });
+      return;
+    }
+
+    const placeholders = roleIds.map(() => '?').join(',');
+    const nextRoles = db
+      .prepare(`SELECT id, code, name FROM roles WHERE id IN (${placeholders})`)
+      .all(...roleIds) as unknown as Array<{ id: string; code: string; name: string }>;
+
+    const guard = canAssignRole(
+      actor,
+      nextRoles.map((r) => r.code),
+    );
+    if (!guard.allowed) {
+      writeAuditLog(db, {
+        actor,
+        action: 'ASSIGN_PROTECTED_ROLE',
+        targetType: 'user_profiles',
+        targetId: targetUserId,
+        targetLabel: targetUser.email,
+        outcome: 'DENIED',
+        reason: guard.reason,
+      });
+      res.status(403).json({ error: guard.reason });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare('DELETE FROM user_roles WHERE user_id = ?').run(targetUserId);
+    for (const r of nextRoles) {
+      db.prepare('INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)').run(
+        targetUserId,
+        r.id,
+        actor.id,
+        now,
+      );
+    }
+
+    writeAuditLog(db, {
+      actor,
+      action: 'UPDATE_USER_ROLES',
+      targetType: 'user_profiles',
+      targetId: targetUserId,
+      targetLabel: `${targetUser.full_name} (${targetUser.email})`,
+      previousState: currentRoles.map((r) => r.name),
+      newState: nextRoles.map((r) => r.name),
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true, roles: nextRoles });
+  });
+
+  app.put('/api/users/:id/projects', requireAuth, (req, res) => {
+    const targetUserId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'users', action: 'update' },
+        { action: 'ASSIGN_USER_PROJECTS', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const assignments: Array<{ project_id: string; site_role?: string }> = Array.isArray(
+      req.body?.assignments,
+    )
+      ? req.body.assignments
+      : [];
+
+    const targetUser = db
+      .prepare('SELECT id, full_name, email FROM user_profiles WHERE id = ?')
+      .get(targetUserId) as { id: string; full_name: string; email: string } | undefined;
+    if (!targetUser) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+
+    const prevProjects = db
+      .prepare('SELECT project_id FROM user_projects WHERE user_id = ?')
+      .all(targetUserId) as unknown as Array<{ project_id: string }>;
+
+    const now = new Date().toISOString();
+    db.prepare('DELETE FROM user_projects WHERE user_id = ?').run(targetUserId);
+    for (const a of assignments) {
+      db.prepare(
+        'INSERT OR IGNORE INTO user_projects (user_id, project_id, site_role, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(targetUserId, String(a.project_id), String(a.site_role || 'Intervenant'), actor.id, now);
+    }
+
+    writeAuditLog(db, {
+      actor,
+      action: 'ASSIGN_USER_PROJECTS',
+      targetType: 'user_profiles',
+      targetId: targetUserId,
+      targetLabel: `${targetUser.full_name} (${targetUser.email})`,
+      previousState: prevProjects.map((p) => p.project_id),
+      newState: assignments.map((a) => a.project_id),
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true });
+  });
+
+  app.post('/api/users/:id/status', requireAuth, (req, res) => {
+    const targetUserId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'users', action: 'update' },
+        { action: 'CHANGE_ACCOUNT_STATUS', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const { status, reason } = req.body ?? {};
+    const nextStatus = String(status || '') as AccountStatus;
+
+    const targetUser = db
+      .prepare('SELECT id, full_name, email, status FROM user_profiles WHERE id = ?')
+      .get(targetUserId) as { id: string; full_name: string; email: string; status: AccountStatus } | undefined;
+
+    if (!targetUser) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+
+    const targetRoles = db
+      .prepare('SELECT r.code FROM roles r INNER JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = ?')
+      .all(targetUserId) as unknown as Array<{ code: string }>;
+
+    if (targetRoles.some((r) => r.code === SUPER_ADMIN_ROLE_CODE)) {
+      res.status(403).json({ error: 'Le compte Super Administrateur ne peut pas être suspendu ou désactivé.' });
+      return;
+    }
+
+    if (!isValidStatusTransition(targetUser.status, nextStatus)) {
+      res.status(400).json({
+        error: `Transition de statut invalide : ${targetUser.status} → ${nextStatus}.`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare('UPDATE user_profiles SET status = ?, updated_at = ? WHERE id = ?').run(
+      nextStatus,
+      now,
+      targetUserId,
+    );
+
+    if (nextStatus === 'suspended' || nextStatus === 'disabled' || nextStatus === 'expired') {
+      db.prepare('UPDATE user_sessions SET is_revoked = 1, revoked_reason = ? WHERE user_id = ? AND is_revoked = 0').run(
+        `Compte passé au statut ${nextStatus}`,
+        targetUserId,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO account_status_history (id, user_id, previous_status, new_status, reason, changed_by, changed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      createId('st'),
+      targetUserId,
+      targetUser.status,
+      nextStatus,
+      String(reason || 'Décision administrative'),
+      actor.id,
+      now,
+    );
+
+    writeAuditLog(db, {
+      actor,
+      action: nextStatus === 'disabled' ? 'DEACTIVATE_EMPLOYEE_ACCOUNT' : 'CHANGE_ACCOUNT_STATUS',
+      targetType: 'user_profiles',
+      targetId: targetUserId,
+      targetLabel: `${targetUser.full_name} (${targetUser.email})`,
+      previousState: { status: targetUser.status },
+      newState: { status: nextStatus, sessions_revoked: nextStatus !== 'active' },
+      outcome: 'ALLOWED',
+      reason: String(reason || ''),
+    });
+
+    res.json({ success: true, status: nextStatus });
+  });
+
+  app.post('/api/users/:id/reset-password', requireAuth, (req, res) => {
+    const targetUserId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'users', action: 'update' },
+        { action: 'TRIGGER_PASSWORD_RESET', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const targetUser = db
+      .prepare('SELECT id, full_name, email, status FROM user_profiles WHERE id = ?')
+      .get(targetUserId) as { id: string; full_name: string; email: string; status: AccountStatus } | undefined;
+
+    if (!targetUser) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+    if (targetUser.status === 'disabled') {
+      res.status(400).json({ error: 'Impossible de réinitialiser un compte désactivé.' });
+      return;
+    }
+
+    const rawToken = generateOpaqueToken();
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
+
+    db.prepare(
+      `INSERT INTO invitations (id, user_id, email, token_hash, type, expires_at, created_by, created_at)
+       VALUES (?, ?, ?, ?, 'password_reset', ?, ?, ?)`,
+    ).run(createId('inv'), targetUser.id, targetUser.email, hashToken(rawToken), expiresAt, actor.id, now);
+
+    writeAuditLog(db, {
+      actor,
+      action: 'TRIGGER_PASSWORD_RESET',
+      targetType: 'user_profiles',
+      targetId: targetUser.id,
+      targetLabel: `${targetUser.full_name} (${targetUser.email})`,
+      outcome: 'ALLOWED',
+      reason: 'Jeton sécurisé de réinitialisation généré (valide 24h)',
+    });
+
+    res.json({
+      success: true,
+      reset_token: rawToken,
+      expires_at: expiresAt,
+    });
+  });
+
+  app.post('/api/users/:id/revoke-sessions', requireAuth, (req, res) => {
+    const targetUserId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'users', action: 'update' },
+        { action: 'REVOKE_USER_SESSIONS', targetType: 'user_profiles', targetId: targetUserId, targetLabel: targetUserId },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    db.prepare(
+      "UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'Révocation forcée par Super Administrateur' WHERE user_id = ? AND is_revoked = 0",
+    ).run(targetUserId);
+
+    writeAuditLog(db, {
+      actor,
+      action: 'ADMIN_REVOKE_SESSIONS',
+      targetType: 'user_profiles',
+      targetId: targetUserId,
+      targetLabel: targetUserId,
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true });
+  });
+
+  app.get('/api/roles', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'roles', action: 'admin' },
+        { action: 'LIST_ROLES', targetType: 'roles', targetLabel: 'Catalogue des rôles' },
+      )
+    ) {
+      return;
+    }
+
+    const roles = db.prepare('SELECT * FROM roles ORDER BY is_system DESC, created_at ASC').all() as unknown as Array<
+      Record<string, unknown>
+    >;
+    const enriched = roles.map((r) => {
+      const perms = db
+        .prepare(
+          `SELECT p.* FROM permissions p INNER JOIN role_permissions rp ON rp.permission_id = p.id WHERE rp.role_id = ?`,
+        )
+        .all(String(r.id)) as unknown as Array<Record<string, unknown>>;
+      return {
+        ...r,
+        is_system: Boolean(r.is_system),
+        is_assignable: Boolean(r.is_assignable),
+        permissions: perms.map((p) => ({ ...p, requires_approval: Boolean(p.requires_approval) })),
+      };
+    });
+
+    const permissions = db.prepare('SELECT * FROM permissions ORDER BY module ASC, action ASC').all() as unknown as Array<
+      Record<string, unknown>
+    >;
+
+    res.json({
+      roles: enriched,
+      permissions: permissions.map((p) => ({ ...p, requires_approval: Boolean(p.requires_approval) })),
+    });
+  });
+
+  app.post('/api/roles', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'roles', action: 'admin' },
+        { action: 'CREATE_CUSTOM_ROLE', targetType: 'roles', targetLabel: String(req.body?.name || 'Nouveau rôle') },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const { name, description, permission_ids } = req.body ?? {};
+    const cleanName = String(name || '').trim();
+    const permIds: string[] = Array.isArray(permission_ids) ? permission_ids.map(String) : [];
+
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Le nom du rôle personnalisé est requis.' });
+      return;
+    }
+    if (permIds.length === 0) {
+      res.status(400).json({ error: 'Sélectionnez au moins une permission.' });
+      return;
+    }
+
+    const code = cleanName
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '');
+
+    if (code === SUPER_ADMIN_ROLE_CODE) {
+      res.status(403).json({ error: 'Nom de rôle réservé au système.' });
+      return;
+    }
+
+    const existing = db.prepare('SELECT id FROM roles WHERE code = ? OR LOWER(name) = LOWER(?)').get(code, cleanName);
+    if (existing) {
+      res.status(409).json({ error: 'Un rôle avec ce nom ou code existe déjà.' });
+      return;
+    }
+
+    const roleId = createId('role');
+    const now = new Date().toISOString();
+
+    db.prepare(
+      'INSERT INTO roles (id, code, name, description, is_system, is_assignable, created_at) VALUES (?, ?, ?, ?, 0, 1, ?)',
+    ).run(roleId, code || roleId, cleanName, String(description || '').trim(), now);
+
+    const insertRP = db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)');
+    for (const pid of permIds) {
+      insertRP.run(roleId, pid);
+    }
+
+    writeAuditLog(db, {
+      actor,
+      action: 'CREATE_CUSTOM_ROLE',
+      targetType: 'roles',
+      targetId: roleId,
+      targetLabel: cleanName,
+      newState: { permissions_count: permIds.length },
+      outcome: 'ALLOWED',
+    });
+
+    res.status(201).json({ role_id: roleId, name: cleanName, code });
+  });
+
+  app.put('/api/roles/:id', requireAuth, (req, res) => {
+    const roleId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'roles', action: 'admin' },
+        { action: 'UPDATE_ROLE_PERMISSIONS', targetType: 'roles', targetId: roleId, targetLabel: roleId },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const roleRow = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as
+      | { id: string; code: string; name: string }
+      | undefined;
+
+    if (!roleRow) {
+      res.status(404).json({ error: 'Rôle introuvable.' });
+      return;
+    }
+    if (roleRow.code === SUPER_ADMIN_ROLE_CODE) {
+      res.status(403).json({ error: 'Les permissions du Super Administrateur sont immuables.' });
+      return;
+    }
+
+    const { name, description, permission_ids } = req.body ?? {};
+    const permIds: string[] = Array.isArray(permission_ids) ? permission_ids.map(String) : [];
+    const prevPerms = db
+      .prepare('SELECT permission_id FROM role_permissions WHERE role_id = ?')
+      .all(roleId) as unknown as Array<{ permission_id: string }>;
+
+    if (name && String(name).trim().length >= 2) {
+      db.prepare('UPDATE roles SET name = ?, description = ? WHERE id = ?').run(
+        String(name).trim(),
+        String(description ?? '').trim(),
+        roleId,
+      );
+    }
+    db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
+    const insertRP = db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)');
+    for (const pid of permIds) {
+      insertRP.run(roleId, pid);
+    }
+
+    writeAuditLog(db, {
+      actor,
+      action: 'UPDATE_ROLE_PERMISSIONS',
+      targetType: 'roles',
+      targetId: roleId,
+      targetLabel: roleRow.name,
+      previousState: { permissions_count: prevPerms.length },
+      newState: { permissions_count: permIds.length },
+      outcome: 'ALLOWED',
+      reason: 'Droits actualisés immédiatement côté serveur pour toutes les sessions actives.',
+    });
+
+    res.json({ success: true });
+  });
+
+  app.get('/api/audit-logs', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'audit', action: 'read' },
+        { action: 'READ_AUDIT_LOGS', targetType: 'audit_logs', targetLabel: 'Journal d\'audit' },
+      )
+    ) {
+      return;
+    }
+    const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 150').all();
+    res.json({ logs });
+  });
+
+  app.get('/api/login-history', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'users', action: 'read' },
+        { action: 'READ_GLOBAL_LOGIN_HISTORY', targetType: 'login_history', targetLabel: 'Historique des connexions' },
+      )
+    ) {
+      return;
+    }
+    const history = db.prepare('SELECT * FROM login_history ORDER BY created_at DESC LIMIT 100').all();
+    res.json({ history });
+  });
+
+  app.get('/api/security-settings', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'security_settings', action: 'admin' },
+        { action: 'READ_SECURITY_SETTINGS', targetType: 'security_settings', targetLabel: 'Paramètres de sécurité' },
+      )
+    ) {
+      return;
+    }
+    const sec = getSecuritySettingsRow(db);
+    res.json({
+      settings: {
+        ...sec,
+        require_mfa_admins: Boolean(sec.require_mfa_admins),
+        require_mfa_all: Boolean(sec.require_mfa_all),
+      },
+    });
+  });
+
+  app.put('/api/security-settings', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'security_settings', action: 'admin' },
+        { action: 'UPDATE_SECURITY_SETTINGS', targetType: 'security_settings', targetLabel: 'Paramètres de sécurité' },
+      )
+    ) {
+      return;
+    }
+
+    const actor = req.authUser!;
+    const prev = getSecuritySettingsRow(db);
+    const {
+      require_mfa_admins,
+      require_mfa_all,
+      min_password_length,
+      session_timeout_minutes,
+      max_failed_logins,
+      offline_sync_retention_days,
+    } = req.body ?? {};
+
+    const nextMinPwd = Math.max(8, Math.min(32, Number(min_password_length ?? prev.min_password_length)));
+    const nextTimeout = Math.max(15, Math.min(1440, Number(session_timeout_minutes ?? prev.session_timeout_minutes)));
+    const nextMaxFail = Math.max(3, Math.min(20, Number(max_failed_logins ?? prev.max_failed_logins)));
+    const nextRetention = Math.max(7, Math.min(365, Number(offline_sync_retention_days ?? prev.offline_sync_retention_days)));
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE security_settings
+       SET require_mfa_admins = ?, require_mfa_all = ?, min_password_length = ?, session_timeout_minutes = ?, max_failed_logins = ?, offline_sync_retention_days = ?, updated_by = ?, updated_at = ?
+       WHERE id = 'default'`,
+    ).run(
+      require_mfa_admins ? 1 : 0,
+      require_mfa_all ? 1 : 0,
+      nextMinPwd,
+      nextTimeout,
+      nextMaxFail,
+      nextRetention,
+      actor.full_name,
+      now,
+    );
+
+    writeAuditLog(db, {
+      actor,
+      action: 'UPDATE_SECURITY_SETTINGS',
+      targetType: 'security_settings',
+      targetId: 'default',
+      targetLabel: 'Politique de sécurité globale',
+      previousState: {
+        require_mfa_admins: Boolean(prev.require_mfa_admins),
+        min_password_length: prev.min_password_length,
+      },
+      newState: {
+        require_mfa_admins: Boolean(require_mfa_admins),
+        require_mfa_all: Boolean(require_mfa_all),
+        min_password_length: nextMinPwd,
+      },
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true });
+  });
+
+  // =========================================================================
+  // 5. CHANTIERS & PROJETS (Niveau 2 & Niveau 3 Périmètre)
+  // =========================================================================
+  app.get('/api/projects', requireAuth, (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const evalRes = evaluateAccess(evalUser, { module: 'projects', action: 'read' });
+    if (!evalRes.allowed) {
+      writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'READ_PROJECTS',
+        targetType: 'projects',
+        targetLabel: 'Liste des chantiers',
+        outcome: 'DENIED',
+        reason: evalRes.reason,
+      });
+      res.status(403).json({ error: evalRes.reason });
+      return;
+    }
+
+    let projects: Array<Record<string, unknown>>;
+    if (evalRes.matchedScope === 'all') {
+      projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all() as unknown as Array<
+        Record<string, unknown>
+      >;
+    } else {
+      const assigned = evalUser.assigned_project_ids;
+      if (assigned.length === 0) {
+        res.json({ projects: [], scope: 'assigned_projects' });
+        return;
+      }
+      const ph = assigned.map(() => '?').join(',');
+      projects = db
+        .prepare(`SELECT * FROM projects WHERE id IN (${ph}) ORDER BY created_at ASC`)
+        .all(...assigned) as unknown as Array<Record<string, unknown>>;
+    }
+
+    const enriched = projects.map((p) => {
+      const members = db
+        .prepare(
+          `SELECT up.user_id, u.full_name, up.site_role, u.status
+           FROM user_projects up
+           INNER JOIN user_profiles u ON u.id = up.user_id
+           WHERE up.project_id = ?`,
+        )
+        .all(String(p.id));
+      return { ...p, assigned_members: members };
+    });
+
+    res.json({ projects: enriched, scope: evalRes.matchedScope });
+  });
+
+  app.get('/api/projects/:id', requireAuth, (req, res) => {
+    const projectId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'projects', action: 'read', projectId },
+        { action: 'ACCESS_PROJECT_DETAIL', targetType: 'projects', targetId: projectId, targetLabel: projectId },
+      )
+    ) {
+      return;
+    }
+
+    const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId);
+    if (!project) {
+      res.status(404).json({ error: 'Chantier introuvable.' });
+      return;
+    }
+    res.json({ project });
+  });
+
+  app.post('/api/projects', requireAuth, (req, res) => {
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'projects', action: 'create' },
+        { action: 'CREATE_PROJECT', targetType: 'projects', targetLabel: String(req.body?.name || 'Nouveau chantier') },
+      )
+    ) {
+      return;
+    }
+
+    const { code, name, client_name, location, budget_xaf, start_date } = req.body ?? {};
+    if (!code || !name || !client_name || !location) {
+      res.status(400).json({ error: 'Code, nom, client et localisation requis.' });
+      return;
+    }
+    const id = createId('proj');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO projects (id, code, name, client_name, location, image_url, budget_xaf, spent_xaf, progress_pct, status, start_date, created_at)
+       VALUES (?, ?, ?, ?, ?, '', ?, 0, 0, 'active', ?, ?)`,
+    ).run(
+      id,
+      String(code).trim().toUpperCase(),
+      String(name).trim(),
+      String(client_name).trim(),
+      String(location).trim(),
+      Math.max(0, Number(budget_xaf || 0)),
+      String(start_date || now.slice(0, 10)),
+      now,
+    );
+
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: 'CREATE_PROJECT',
+      targetType: 'projects',
+      targetId: id,
+      targetLabel: `${code} — ${name}`,
+      outcome: 'ALLOWED',
+    });
+
+    res.status(201).json({ id });
+  });
+
+  // =========================================================================
+  // 6. RAPPORTS JOURNALIERS & SYNCHRONISATION HORS CONNEXION
+  // =========================================================================
+  app.get('/api/daily-reports', requireAuth, (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const projectIdFilter = req.query.project_id ? String(req.query.project_id) : undefined;
+    const evalRes = evaluateAccess(evalUser, {
+      module: 'daily_reports',
+      action: 'read',
+      projectId: projectIdFilter,
+    });
+    if (!evalRes.allowed) {
+      writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'READ_DAILY_REPORTS',
+        targetType: 'daily_reports',
+        targetId: projectIdFilter ?? null,
+        targetLabel: projectIdFilter ?? 'Rapports journaliers',
+        outcome: 'DENIED',
+        reason: evalRes.reason,
+      });
+      res.status(403).json({ error: evalRes.reason });
+      return;
+    }
+
+    let rows: Array<Record<string, unknown>> = [];
+    if (evalRes.matchedScope === 'all') {
+      rows = projectIdFilter
+        ? (db
+            .prepare(
+              `SELECT r.*, p.name as project_name, p.code as project_code
+               FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
+               WHERE r.project_id = ? ORDER BY r.report_date DESC, r.created_at DESC`,
+            )
+            .all(projectIdFilter) as unknown as Array<Record<string, unknown>>)
+        : (db
+            .prepare(
+              `SELECT r.*, p.name as project_name, p.code as project_code
+               FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
+               ORDER BY r.report_date DESC, r.created_at DESC`,
+            )
+            .all() as unknown as Array<Record<string, unknown>>);
+    } else {
+      const assigned = evalUser.assigned_project_ids;
+      if (assigned.length > 0) {
+        const ph = assigned.map(() => '?').join(',');
+        rows = db
+          .prepare(
+            `SELECT r.*, p.name as project_name, p.code as project_code
+             FROM daily_reports r INNER JOIN projects p ON p.id = r.project_id
+             WHERE r.project_id IN (${ph}) ORDER BY r.report_date DESC, r.created_at DESC`,
+          )
+          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+      }
+    }
+
+    res.json({
+      reports: rows.map((r) => ({ ...r, synced_from_offline: Boolean(r.synced_from_offline) })),
+    });
+  });
+
+  app.post('/api/daily-reports', requireAuth, (req, res) => {
+    const { project_id, report_date, weather, workers_count, summary, issues, progress_delta } =
+      req.body ?? {};
+    const projectId = String(project_id || '');
+    if (!projectId || !summary) {
+      res.status(400).json({ error: 'Chantier et résumé des travaux requis.' });
+      return;
+    }
+
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'daily_reports', action: 'create', projectId },
+        { action: 'CREATE_DAILY_REPORT', targetType: 'projects', targetId: projectId, targetLabel: `Rapport chantier ${projectId}` },
+      )
+    ) {
+      return;
+    }
+
+    const user = req.authUser!;
+    const id = createId('rep');
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO daily_reports (id, project_id, author_id, author_name, report_date, weather, workers_count, summary, issues, progress_delta, synced_from_offline, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'submitted', ?)`,
+    ).run(
+      id,
+      projectId,
+      user.id,
+      user.full_name,
+      String(report_date || now.slice(0, 10)),
+      String(weather || 'Ensoleillé'),
+      Math.max(0, Number(workers_count || 0)),
+      String(summary).trim(),
+      String(issues || '').trim(),
+      Math.max(0, Math.min(25, Number(progress_delta || 0))),
+      now,
+    );
+
+    if (Number(progress_delta || 0) > 0) {
+      db.prepare('UPDATE projects SET progress_pct = MIN(100, progress_pct + ?) WHERE id = ?').run(
+        Math.min(25, Number(progress_delta)),
+        projectId,
+      );
+    }
+
+    writeAuditLog(db, {
+      actor: user,
+      previewInfo: req.previewInfo ?? null,
+      action: 'CREATE_DAILY_REPORT',
+      targetType: 'daily_reports',
+      targetId: id,
+      targetLabel: `Rapport ${projectId}`,
+      outcome: 'ALLOWED',
+    });
+
+    res.status(201).json({ id });
+  });
+
+  app.post('/api/daily-reports/sync', requireAuth, (req, res) => {
+    const items = Array.isArray(req.body?.reports) ? req.body.reports : [];
+    const user = req.authUser!;
+    const evalUser = req.effectiveUser ?? user;
+    const syncedIds: string[] = [];
+    const rejected: Array<{ client_offline_id: string; reason: string }> = [];
+    const now = new Date().toISOString();
+
+    for (const item of items) {
+      const clientId = String(item.client_offline_id || '');
+      const projectId = String(item.project_id || '');
+      const evalRes = evaluateAccess(evalUser, { module: 'daily_reports', action: 'create', projectId });
+      if (!evalRes.allowed) {
+        rejected.push({ client_offline_id: clientId, reason: evalRes.reason ?? 'Accès refusé' });
+        writeAuditLog(db, {
+          actor: user,
+          previewInfo: req.previewInfo ?? null,
+          action: 'SYNC_OFFLINE_REPORT',
+          targetType: 'projects',
+          targetId: projectId,
+          targetLabel: `Sync hors ligne ${projectId}`,
+          outcome: 'DENIED',
+          reason: evalRes.reason,
+        });
+        continue;
+      }
+
+      const dup = clientId
+        ? db.prepare('SELECT id FROM daily_reports WHERE client_offline_id = ?').get(clientId)
+        : null;
+      if (dup) {
+        syncedIds.push(clientId);
+        continue;
+      }
+
+      const id = createId('rep');
+      db.prepare(
+        `INSERT INTO daily_reports (id, project_id, author_id, author_name, report_date, weather, workers_count, summary, issues, progress_delta, client_offline_id, synced_from_offline, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'submitted', ?)`,
+      ).run(
+        id,
+        projectId,
+        user.id,
+        user.full_name,
+        String(item.report_date || now.slice(0, 10)),
+        String(item.weather || 'Ensoleillé'),
+        Math.max(0, Number(item.workers_count || 0)),
+        String(item.summary || '').trim(),
+        String(item.issues || '').trim(),
+        Math.max(0, Math.min(25, Number(item.progress_delta || 0))),
+        clientId || null,
+        now,
+      );
+      syncedIds.push(clientId);
+    }
+
+    if (syncedIds.length > 0) {
+      writeAuditLog(db, {
+        actor: user,
+        previewInfo: req.previewInfo ?? null,
+        action: 'SYNC_OFFLINE_REPORTS',
+        targetType: 'daily_reports',
+        targetLabel: `${syncedIds.length} rapport(s) terrain synchronisé(s)`,
+        outcome: 'ALLOWED',
+      });
+    }
+
+    res.json({ synced_ids: syncedIds, rejected });
+  });
+
+  app.post('/api/daily-reports/:id/validate', requireAuth, (req, res) => {
+    const reportId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'daily_reports', action: 'approve' },
+        { action: 'VALIDATE_DAILY_REPORT', targetType: 'daily_reports', targetId: reportId, targetLabel: reportId },
+      )
+    ) {
+      return;
+    }
+    db.prepare("UPDATE daily_reports SET status = 'validated' WHERE id = ?").run(reportId);
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: 'VALIDATE_DAILY_REPORT',
+      targetType: 'daily_reports',
+      targetId: reportId,
+      targetLabel: `Rapport ${reportId}`,
+      outcome: 'ALLOWED',
+    });
+    res.json({ success: true });
+  });
+
+  // =========================================================================
+  // 7. PLANS ÉLECTRIQUES & DOCUMENTS TECHNIQUES
+  // =========================================================================
+  app.get('/api/plans', requireAuth, (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const evalRes = evaluateAccess(evalUser, { module: 'plans', action: 'read' });
+    if (!evalRes.allowed) {
+      res.status(403).json({ error: evalRes.reason });
+      return;
+    }
+
+    let plans: Array<Record<string, unknown>> = [];
+    if (evalRes.matchedScope === 'all') {
+      plans = db
+        .prepare(
+          `SELECT tp.*, p.name as project_name FROM technical_plans tp INNER JOIN projects p ON p.id = tp.project_id ORDER BY tp.updated_at DESC`,
+        )
+        .all() as unknown as Array<Record<string, unknown>>;
+    } else {
+      const assigned = evalUser.assigned_project_ids;
+      if (assigned.length > 0) {
+        const ph = assigned.map(() => '?').join(',');
+        plans = db
+          .prepare(
+            `SELECT tp.*, p.name as project_name FROM technical_plans tp INNER JOIN projects p ON p.id = tp.project_id WHERE tp.project_id IN (${ph}) ORDER BY tp.updated_at DESC`,
+          )
+          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+      }
+    }
+    res.json({ plans });
+  });
+
+  app.post('/api/plans', requireAuth, (req, res) => {
+    const { project_id, title, reference_code, version, category } = req.body ?? {};
+    const projectId = String(project_id || '');
+    if (!projectId || !title || !reference_code) {
+      res.status(400).json({ error: 'Chantier, titre et référence requis.' });
+      return;
+    }
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'plans', action: 'create', projectId },
+        { action: 'CREATE_TECHNICAL_PLAN', targetType: 'technical_plans', targetId: projectId, targetLabel: String(title) },
+      )
+    ) {
+      return;
+    }
+    const id = createId('pln');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO technical_plans (id, project_id, title, reference_code, version, category, status, author_id, author_name, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
+    ).run(
+      id,
+      projectId,
+      String(title).trim(),
+      String(reference_code).trim().toUpperCase(),
+      String(version || 'v1.0'),
+      String(category || 'Schéma Électrique'),
+      req.authUser!.id,
+      req.authUser!.full_name,
+      now,
+      now,
+    );
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      action: 'CREATE_TECHNICAL_PLAN',
+      targetType: 'technical_plans',
+      targetId: id,
+      targetLabel: `${reference_code} — ${title}`,
+      outcome: 'ALLOWED',
+    });
+    res.status(201).json({ id });
+  });
+
+  app.post('/api/plans/:id/publish', requireAuth, (req, res) => {
+    const planId = String(req.params.id);
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'plans', action: 'approve' },
+        { action: 'PUBLISH_TECHNICAL_PLAN', targetType: 'technical_plans', targetId: planId, targetLabel: planId },
+      )
+    ) {
+      return;
+    }
+    const plan = db.prepare('SELECT id, title, reference_code FROM technical_plans WHERE id = ?').get(planId) as
+      | { id: string; title: string; reference_code: string }
+      | undefined;
+    if (!plan) {
+      res.status(404).json({ error: 'Plan introuvable.' });
+      return;
+    }
+    db.prepare("UPDATE technical_plans SET status = 'published', approved_by = ?, updated_at = ? WHERE id = ?").run(
+      req.authUser!.full_name,
+      new Date().toISOString(),
+      planId,
+    );
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: 'PUBLISH_TECHNICAL_PLAN',
+      targetType: 'technical_plans',
+      targetId: planId,
+      targetLabel: `${plan.reference_code} — ${plan.title}`,
+      outcome: 'ALLOWED',
+    });
+    res.json({ success: true });
+  });
+
+  // =========================================================================
+  // 7B. MATRICE DES DOCUMENTS SOCIÉTÉ (Unifilaire, Bilan, Check-List, PV, DOE)
+  // =========================================================================
+  app.get('/api/documents', requireAuth, (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const projectIdFilter = req.query.project_id ? String(req.query.project_id) : undefined;
+    const evalRes = evaluateAccess(evalUser, {
+      module: 'documents',
+      action: 'read',
+      projectId: projectIdFilter,
+    });
+    if (!evalRes.allowed) {
+      res.status(403).json({ error: evalRes.reason });
+      return;
+    }
+
+    let rows: Array<Record<string, unknown>> = [];
+    const baseSelect = `SELECT d.*, p.name as project_name, p.code as project_code, p.client_name as project_client, p.location as project_location
+      FROM site_documents d INNER JOIN projects p ON p.id = d.project_id`;
+
+    if (evalRes.matchedScope === 'all') {
+      rows = projectIdFilter
+        ? (db
+            .prepare(`${baseSelect} WHERE d.project_id = ? ORDER BY d.updated_at DESC`)
+            .all(projectIdFilter) as unknown as Array<Record<string, unknown>>)
+        : (db
+            .prepare(`${baseSelect} ORDER BY d.updated_at DESC`)
+            .all() as unknown as Array<Record<string, unknown>>);
+    } else {
+      const assigned = evalUser.assigned_project_ids;
+      if (assigned.length > 0) {
+        const ph = assigned.map(() => '?').join(',');
+        rows = db
+          .prepare(`${baseSelect} WHERE d.project_id IN (${ph}) ORDER BY d.updated_at DESC`)
+          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+      }
+    }
+
+    const documents = rows.map((r) => {
+      let parsedPayload: Record<string, unknown> = {};
+      try {
+        parsedPayload = JSON.parse(String(r.payload_json || '{}'));
+      } catch {
+        parsedPayload = {};
+      }
+      return {
+        ...r,
+        payload: parsedPayload,
+        synced_from_offline: Boolean(r.synced_from_offline),
+      };
+    });
+
+    res.json({ documents });
+  });
+
+  app.post('/api/documents', requireAuth, (req, res) => {
+    const { project_id, doc_type, reference_code, title, version, payload, submit_now } = req.body ?? {};
+    const projectId = String(project_id || '').trim();
+    const docTypeRaw = String(doc_type || '').trim();
+
+    if (!projectId || !isValidCompanyDocType(docTypeRaw) || !title || !reference_code) {
+      res.status(400).json({ error: 'Chantier, type de document valide, référence et titre requis.' });
+      return;
+    }
+
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'documents', action: 'create', projectId },
+        {
+          action: 'CREATE_SITE_DOCUMENT',
+          targetType: 'site_documents',
+          targetId: projectId,
+          targetLabel: `${reference_code} — ${title}`,
+        },
+      )
+    ) {
+      return;
+    }
+
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const roleCodes = evalUser.roles.map((r) => r.code);
+    if (!canRoleAuthorDocType(roleCodes, evalUser.is_super_admin, docTypeRaw)) {
+      const def = DOC_MATRIX_BY_TYPE[docTypeRaw];
+      const reason = `Matrice GFN : ce document (${def.title}) doit être rédigé par ${def.primary_author_label}.`;
+      writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'CREATE_SITE_DOCUMENT',
+        targetType: 'site_documents',
+        targetId: projectId,
+        targetLabel: `${def.title} (${reference_code})`,
+        outcome: 'DENIED',
+        reason,
+      });
+      res.status(403).json({ error: reason });
+      return;
+    }
+
+    const def = DOC_MATRIX_BY_TYPE[docTypeRaw];
+    const id = createId('doc');
+    const now = new Date().toISOString();
+    const status = submit_now === false ? 'draft' : 'submitted';
+    const safePayload = payload && typeof payload === 'object' ? payload : {};
+    const authorRoleName = evalUser.roles.map((r) => r.name).join(', ') || def.primary_author_label;
+
+    db.prepare(
+      `INSERT INTO site_documents (
+        id, project_id, doc_type, reference_code, title, domain, version, payload_json,
+        status, author_id, author_name, author_role_name, synced_from_offline, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    ).run(
+      id,
+      projectId,
+      docTypeRaw,
+      String(reference_code).trim().toUpperCase(),
+      String(title).trim(),
+      def.domain,
+      String(version || 'v1.0').trim(),
+      JSON.stringify(safePayload),
+      status,
+      req.authUser!.id,
+      req.authUser!.full_name,
+      authorRoleName,
+      now,
+      now,
+    );
+
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: 'CREATE_SITE_DOCUMENT',
+      targetType: 'site_documents',
+      targetId: id,
+      targetLabel: `${reference_code} — ${def.title}`,
+      newState: { status, doc_type: docTypeRaw },
+      outcome: 'ALLOWED',
+    });
+
+    res.status(201).json({ id, status });
+  });
+
+  app.post('/api/documents/sync', requireAuth, (req, res) => {
+    const items = Array.isArray(req.body?.documents) ? req.body.documents : [];
+    const user = req.authUser!;
+    const evalUser = req.effectiveUser ?? user;
+    const roleCodes = evalUser.roles.map((r) => r.code);
+    const syncedIds: string[] = [];
+    const rejected: Array<{ client_offline_id: string; reason: string }> = [];
+    const now = new Date().toISOString();
+
+    for (const item of items) {
+      const clientId = String(item.client_offline_id || '');
+      const projectId = String(item.project_id || '');
+      const docTypeRaw = String(item.doc_type || '');
+
+      if (!isValidCompanyDocType(docTypeRaw)) {
+        rejected.push({ client_offline_id: clientId, reason: 'Type de document invalide.' });
+        continue;
+      }
+
+      const evalRes = evaluateAccess(evalUser, { module: 'documents', action: 'create', projectId });
+      if (!evalRes.allowed) {
+        rejected.push({ client_offline_id: clientId, reason: evalRes.reason ?? 'Accès refusé' });
+        writeAuditLog(db, {
+          actor: user,
+          previewInfo: req.previewInfo ?? null,
+          action: 'SYNC_OFFLINE_DOCUMENT',
+          targetType: 'site_documents',
+          targetId: projectId,
+          targetLabel: `${docTypeRaw} (${projectId})`,
+          outcome: 'DENIED',
+          reason: evalRes.reason,
+        });
+        continue;
+      }
+
+      if (!canRoleAuthorDocType(roleCodes, evalUser.is_super_admin, docTypeRaw)) {
+        const reason = `Rôle non autorisé à produire ${DOC_MATRIX_BY_TYPE[docTypeRaw].title}.`;
+        rejected.push({ client_offline_id: clientId, reason });
+        continue;
+      }
+
+      const dup = clientId
+        ? db.prepare('SELECT id FROM site_documents WHERE client_offline_id = ?').get(clientId)
+        : null;
+      if (dup) {
+        syncedIds.push(clientId);
+        continue;
+      }
+
+      const def = DOC_MATRIX_BY_TYPE[docTypeRaw];
+      const id = createId('doc');
+      const safePayload = item.payload && typeof item.payload === 'object' ? item.payload : {};
+      db.prepare(
+        `INSERT INTO site_documents (
+          id, project_id, doc_type, reference_code, title, domain, version, payload_json,
+          status, author_id, author_name, author_role_name, client_offline_id, synced_from_offline, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        id,
+        projectId,
+        docTypeRaw,
+        String(item.reference_code || `${def.default_prefix}-OFF`).trim().toUpperCase(),
+        String(item.title || def.title).trim(),
+        def.domain,
+        String(item.version || 'v1.0'),
+        JSON.stringify(safePayload),
+        user.id,
+        user.full_name,
+        evalUser.roles.map((r) => r.name).join(', ') || def.primary_author_label,
+        clientId || null,
+        now,
+        now,
+      );
+      syncedIds.push(clientId);
+    }
+
+    if (syncedIds.length > 0) {
+      writeAuditLog(db, {
+        actor: user,
+        previewInfo: req.previewInfo ?? null,
+        action: 'SYNC_OFFLINE_DOCUMENTS',
+        targetType: 'site_documents',
+        targetLabel: `${syncedIds.length} fiche(s) technique(s) synchronisée(s)`,
+        outcome: 'ALLOWED',
+      });
+    }
+
+    res.json({ synced_ids: syncedIds, rejected });
+  });
+
+  app.post('/api/documents/:id/decision', requireAuth, (req, res) => {
+    const docId = String(req.params.id);
+    const doc = db
+      .prepare('SELECT id, project_id, doc_type, reference_code, title, status FROM site_documents WHERE id = ?')
+      .get(docId) as
+      | { id: string; project_id: string; doc_type: string; reference_code: string; title: string; status: string }
+      | undefined;
+
+    if (!doc || !isValidCompanyDocType(doc.doc_type)) {
+      res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+
+    if (
+      !enforceAccess(
+        req,
+        res,
+        { module: 'documents', action: 'approve', projectId: doc.project_id },
+        {
+          action: 'DECIDE_SITE_DOCUMENT',
+          targetType: 'site_documents',
+          targetId: docId,
+          targetLabel: `${doc.reference_code} — ${doc.title}`,
+        },
+      )
+    ) {
+      return;
+    }
+
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const roleCodes = evalUser.roles.map((r) => r.code);
+    if (!canRoleValidateDocType(roleCodes, evalUser.is_super_admin, doc.doc_type)) {
+      const def = DOC_MATRIX_BY_TYPE[doc.doc_type];
+      const reason = `Matrice GFN : la validation finale de « ${def.title} » est réservée à : ${def.final_validator_label}.`;
+      writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'DECIDE_SITE_DOCUMENT',
+        targetType: 'site_documents',
+        targetId: docId,
+        targetLabel: `${doc.reference_code} — ${doc.title}`,
+        outcome: 'DENIED',
+        reason,
+      });
+      res.status(403).json({ error: reason });
+      return;
+    }
+
+    const decision = req.body?.decision === 'rejected' ? 'rejected' : 'validated';
+    const comment = req.body?.comment ? String(req.body.comment).trim() : null;
+    const clientApprovalName = req.body?.client_approval_name ? String(req.body.client_approval_name).trim() : null;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE site_documents
+       SET status = ?, validator_id = ?, validator_name = ?, validator_comment = ?, validated_at = ?,
+           client_approval_name = COALESCE(?, client_approval_name),
+           client_approved_at = CASE WHEN ? IS NOT NULL THEN ? ELSE client_approved_at END,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      decision,
+      req.authUser!.id,
+      req.authUser!.full_name,
+      comment,
+      now,
+      clientApprovalName,
+      clientApprovalName,
+      now,
+      now,
+      docId,
+    );
+
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: decision === 'validated' ? 'DOCUMENT_VALIDATED' : 'DOCUMENT_REJECTED',
+      targetType: 'site_documents',
+      targetId: docId,
+      targetLabel: `${doc.reference_code} — ${doc.title}`,
+      previousState: { status: doc.status },
+      newState: { status: decision, client_approval_name: clientApprovalName },
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true, status: decision });
+  });
+
+  // =========================================================================
+  // 7C. BIBLIOTHÈQUE CLOUD PLANS PDF (Unifilaire / Multifilaire / Implantation)
+  // =========================================================================
+  app.get('/api/cloud-plans/status', requireAuth, (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    res.json({
+      storage_mode: cloudStorage.provider,
+      bucket_label: cloudStorage.bucketLabel,
+      max_file_mb: Math.round(MAX_PDF_BYTES / (1024 * 1024)),
+      can_upload: canRoleManageCloudPlans(evalUser),
+    });
+  });
+
+  app.get('/api/cloud-plans', requireAuth, (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const projectFilter = req.query.project_id ? String(req.query.project_id) : undefined;
+    const categoryFilter = req.query.category ? String(req.query.category) : undefined;
+
+    const allRows = db
+      .prepare(
+        `SELECT pf.*, p.code as project_code, p.name as project_name
+         FROM plan_pdf_files pf
+         INNER JOIN projects p ON p.id = pf.project_id
+         ORDER BY pf.created_at DESC`,
+      )
+      .all() as unknown as Array<Record<string, unknown>>;
+
+    const hasAllRead =
+      evalUser.is_super_admin ||
+      evalUser.permissions.some((p) => p.module === 'plans' && p.action === 'read' && p.scope === 'all');
+
+    const visible = allRows.filter((row) => {
+      if (projectFilter && String(row.project_id) !== projectFilter) return false;
+      if (categoryFilter && categoryFilter !== 'all' && String(row.plan_category) !== categoryFilter) {
+        return false;
+      }
+      if (String(row.visibility) === 'all_staff') return true;
+      if (hasAllRead) return true;
+      return evalUser.assigned_project_ids.includes(String(row.project_id));
+    });
+
+    res.json({
+      files: visible.map(({ object_key: _ignored, ...rest }) => rest),
+      storage_mode: cloudStorage.provider,
+      bucket_label: cloudStorage.bucketLabel,
+    });
+  });
+
+  app.post('/api/cloud-plans', requireAuth, async (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const {
+      project_id,
+      document_id,
+      plan_category,
+      reference_code,
+      title,
+      version,
+      file_name,
+      mime_type,
+      file_base64,
+      visibility,
+    } = req.body ?? {};
+
+    const projectId = String(project_id || '').trim();
+    const categoryRaw = String(plan_category || '').trim();
+    const cleanTitle = String(title || '').trim();
+    const cleanRef = String(reference_code || '').trim().toUpperCase();
+    const cleanVersion = String(version || 'v1.0').trim() || 'v1.0';
+    const cleanVisibility = visibility === 'assigned_projects' ? 'assigned_projects' : 'all_staff';
+
+    if (
+      !projectId ||
+      !['unifilaire', 'multifilaire', 'implantation'].includes(categoryRaw) ||
+      !cleanTitle ||
+      !cleanRef ||
+      !file_base64
+    ) {
+      res.status(400).json({
+        error: 'Chantier, catégorie (unifilaire/multifilaire/implantation), référence, titre et fichier PDF requis.',
+      });
+      return;
+    }
+
+    if (!canRoleManageCloudPlans(evalUser)) {
+      const reason = 'Seuls les Ingénieurs Énergie, Chefs de chantier et le Super Administrateur peuvent déposer des plans PDF.';
+      writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'UPLOAD_CLOUD_PLAN_PDF',
+        targetType: 'plan_pdf_files',
+        targetId: projectId,
+        targetLabel: `${cleanRef} — ${cleanTitle}`,
+        outcome: 'DENIED',
+        reason,
+      });
+      res.status(403).json({ error: reason });
+      return;
+    }
+
+    const accessPlans = evaluateAccess(evalUser, { module: 'plans', action: 'create', projectId });
+    const accessDocs = evaluateAccess(evalUser, { module: 'documents', action: 'create', projectId });
+    if (!accessPlans.allowed && !accessDocs.allowed) {
+      const reason = accessPlans.reason ?? accessDocs.reason ?? 'Chantier hors de votre périmètre.';
+      writeAuditLog(db, {
+        actor: req.authUser!,
+        previewInfo: req.previewInfo ?? null,
+        action: 'UPLOAD_CLOUD_PLAN_PDF',
+        targetType: 'plan_pdf_files',
+        targetId: projectId,
+        targetLabel: `${cleanRef} — ${cleanTitle}`,
+        outcome: 'DENIED',
+        reason,
+      });
+      res.status(403).json({ error: reason });
+      return;
+    }
+
+    const projRow = db.prepare('SELECT id, name FROM projects WHERE id = ?').get(projectId) as
+      | { id: string; name: string }
+      | undefined;
+    if (!projRow) {
+      res.status(404).json({ error: 'Chantier introuvable.' });
+      return;
+    }
+
+    const rawB64 = String(file_base64).replace(/^data:[^;]+;base64,/, '').trim();
+    const pdfBuffer = Buffer.from(rawB64, 'base64');
+    const validation = validatePdfUpload(
+      pdfBuffer,
+      String(file_name || `${cleanRef}.pdf`),
+      mime_type ? String(mime_type) : undefined,
+    );
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.reason });
+      return;
+    }
+
+    const objectKey = buildPlanObjectKey({
+      projectId,
+      category: categoryRaw as 'unifilaire' | 'multifilaire' | 'implantation',
+      referenceCode: cleanRef,
+      version: cleanVersion,
+    });
+
+    try {
+      await cloudStorage.putPdf(objectKey, pdfBuffer);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Erreur lors du transfert vers le stockage cloud.',
+      });
+      return;
+    }
+
+    const id = createId('pdf');
+    const now = new Date().toISOString();
+    const uploaderRoleName = evalUser.roles.map((r) => r.name).join(', ') || 'Ingénieur / Chef';
+
+    db.prepare(
+      `INSERT INTO plan_pdf_files (
+        id, project_id, document_id, plan_category, reference_code, title, version,
+        file_name, file_size_bytes, sha256_hex, storage_provider, storage_bucket,
+        object_key, visibility, uploaded_by, uploader_name, uploader_role_name, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      projectId,
+      document_id ? String(document_id) : null,
+      categoryRaw,
+      cleanRef,
+      cleanTitle,
+      cleanVersion,
+      validation.safeFileName,
+      pdfBuffer.length,
+      validation.sha256Hex,
+      cloudStorage.provider,
+      cloudStorage.bucketLabel,
+      objectKey,
+      cleanVisibility,
+      req.authUser!.id,
+      req.authUser!.full_name,
+      uploaderRoleName,
+      now,
+    );
+
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: 'UPLOAD_CLOUD_PLAN_PDF',
+      targetType: 'plan_pdf_files',
+      targetId: id,
+      targetLabel: `${cleanRef} — ${validation.safeFileName}`,
+      newState: {
+        category: categoryRaw,
+        visibility: cleanVisibility,
+        provider: cloudStorage.provider,
+        size_bytes: pdfBuffer.length,
+      },
+      outcome: 'ALLOWED',
+    });
+
+    res.status(201).json({
+      id,
+      file_name: validation.safeFileName,
+      storage_provider: cloudStorage.provider,
+      storage_bucket: cloudStorage.bucketLabel,
+    });
+  });
+
+  app.get('/api/cloud-plans/:id/file', requireAuth, async (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const fileId = String(req.params.id);
+    const row = db
+      .prepare(
+        `SELECT pf.*, p.name as project_name
+         FROM plan_pdf_files pf
+         INNER JOIN projects p ON p.id = pf.project_id
+         WHERE pf.id = ?`,
+      )
+      .get(fileId) as
+      | {
+          id: string;
+          project_id: string;
+          project_name: string;
+          plan_category: string;
+          reference_code: string;
+          title: string;
+          file_name: string;
+          object_key: string;
+          visibility: string;
+          uploader_name: string;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Fichier plan PDF introuvable.' });
+      return;
+    }
+
+    const hasAllRead =
+      evalUser.is_super_admin ||
+      evalUser.permissions.some((p) => p.module === 'plans' && p.action === 'read' && p.scope === 'all');
+    const canRead =
+      row.visibility === 'all_staff' ||
+      hasAllRead ||
+      evalUser.assigned_project_ids.includes(row.project_id);
+
+    if (!canRead) {
+      res.status(403).json({ error: 'Accès refusé à ce plan PDF.' });
+      return;
+    }
+
+    let pdfBuffer: Buffer | null = null;
+    try {
+      pdfBuffer = await cloudStorage.getPdf(row.object_key);
+    } catch {
+      pdfBuffer = null;
+    }
+
+    if (!pdfBuffer && row.id.startsWith('pdf_seed_')) {
+      const catLabel =
+        row.plan_category === 'multifilaire'
+          ? 'PLAN MULTIFILAIRE'
+          : row.plan_category === 'implantation'
+            ? 'PLAN IMPLANTATION'
+            : 'PLAN UNIFILAIRE';
+      pdfBuffer = buildSamplePlanPdfBuffer({
+        referenceCode: row.reference_code,
+        title: row.title,
+        projectName: row.project_name,
+        categoryLabel: catLabel,
+        authorName: row.uploader_name,
+      });
+    }
+
+    if (!pdfBuffer) {
+      res.status(404).json({ error: 'Contenu PDF introuvable dans le stockage cloud.' });
+      return;
+    }
+
+    const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+    const safeDownloadName = row.file_name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Content-Disposition', `${disposition}; filename="${safeDownloadName}"`);
+    res.send(pdfBuffer);
+  });
+
+  app.delete('/api/cloud-plans/:id', requireAuth, async (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const fileId = String(req.params.id);
+    const row = db
+      .prepare('SELECT id, project_id, reference_code, title, file_name, object_key, uploaded_by FROM plan_pdf_files WHERE id = ?')
+      .get(fileId) as
+      | {
+          id: string;
+          project_id: string;
+          reference_code: string;
+          title: string;
+          file_name: string;
+          object_key: string;
+          uploaded_by: string;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Plan PDF introuvable.' });
+      return;
+    }
+
+    const canManage = canRoleManageCloudPlans(evalUser);
+    const inScope =
+      evalUser.is_super_admin ||
+      evalUser.assigned_project_ids.includes(row.project_id) ||
+      row.uploaded_by === req.authUser!.id;
+
+    if (!canManage || !inScope) {
+      res.status(403).json({ error: 'Droits insuffisants pour supprimer ce plan PDF.' });
+      return;
+    }
+
+    await cloudStorage.deletePdf(row.object_key).catch(() => {});
+    db.prepare('DELETE FROM plan_pdf_files WHERE id = ?').run(fileId);
+
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: 'DELETE_CLOUD_PLAN_PDF',
+      targetType: 'plan_pdf_files',
+      targetId: fileId,
+      targetLabel: `${row.reference_code} — ${row.file_name}`,
+      outcome: 'ALLOWED',
+    });
+
+    res.json({ success: true });
+  });
+
+  // =========================================================================
+  // 8. STOCKS, ACHATS, FINANCES (XAF) & MAINTENANCE
+  // =========================================================================
+  app.get('/api/inventory', requireAuth, (req, res) => {
+    if (!enforceAccess(req, res, { module: 'inventory', action: 'read' })) return;
+    const items = db
+      .prepare(
+        `SELECT i.*, p.name as project_name FROM inventory_items i LEFT JOIN projects p ON p.id = i.project_id ORDER BY i.name ASC`,
+      )
+      .all();
+    const movements = db
+      .prepare(
+        `SELECT m.*, i.name as item_name, p.name as project_name
+         FROM stock_movements m
+         INNER JOIN inventory_items i ON i.id = m.item_id
+         LEFT JOIN projects p ON p.id = m.project_id
+         ORDER BY m.created_at DESC LIMIT 30`,
+      )
+      .all();
+    res.json({ items, movements });
+  });
+
+  app.post('/api/inventory/movements', requireAuth, (req, res) => {
+    const { item_id, project_id, movement_type, quantity, reference } = req.body ?? {};
+    const qty = Number(quantity || 0);
+    if (!item_id || !['in', 'out', 'transfer'].includes(movement_type) || qty <= 0) {
+      res.status(400).json({ error: 'Article, type et quantité positive requis.' });
+      return;
+    }
+
+    const requiredAction = movement_type === 'transfer' ? 'approve' : 'create';
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const evalCreate = evaluateAccess(evalUser, {
+      module: 'inventory',
+      action: requiredAction,
+      projectId: project_id || undefined,
+    });
+    const evalUpdate = evaluateAccess(evalUser, {
+      module: 'inventory',
+      action: 'update',
+      projectId: project_id || undefined,
+    });
+    if (!evalCreate.allowed && !evalUpdate.allowed) {
+      res.status(403).json({ error: evalCreate.reason ?? evalUpdate.reason });
+      return;
+    }
+
+    const item = db.prepare('SELECT * FROM inventory_items WHERE id = ?').get(String(item_id)) as
+      | { id: string; name: string; quantity: number }
+      | undefined;
+    if (!item) {
+      res.status(404).json({ error: 'Article introuvable.' });
+      return;
+    }
+    if (movement_type === 'out' && item.quantity < qty) {
+      res.status(400).json({ error: 'Stock insuffisant pour cette sortie.' });
+      return;
+    }
+
+    const nextQty = movement_type === 'in' ? item.quantity + qty : movement_type === 'out' ? item.quantity - qty : item.quantity;
+    const now = new Date().toISOString();
+    db.prepare('UPDATE inventory_items SET quantity = ?, project_id = COALESCE(?, project_id), updated_at = ? WHERE id = ?').run(
+      nextQty,
+      project_id ? String(project_id) : null,
+      now,
+      item.id,
+    );
+    db.prepare(
+      `INSERT INTO stock_movements (id, item_id, project_id, movement_type, quantity, reference, actor_id, actor_name, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      createId('mov'),
+      item.id,
+      project_id ? String(project_id) : null,
+      movement_type,
+      qty,
+      String(reference || 'BON-MVT').trim(),
+      req.authUser!.id,
+      req.authUser!.full_name,
+      now,
+    );
+
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      action: `STOCK_MOVEMENT_${String(movement_type).toUpperCase()}`,
+      targetType: 'inventory_items',
+      targetId: item.id,
+      targetLabel: `${item.name} (${qty})`,
+      previousState: { quantity: item.quantity },
+      newState: { quantity: nextQty },
+      outcome: 'ALLOWED',
+    });
+
+    res.status(201).json({ success: true, quantity: nextQty });
+  });
+
+  app.get('/api/purchases', requireAuth, (req, res) => {
+    if (!enforceAccess(req, res, { module: 'purchases', action: 'read' })) return;
+    const purchases = db
+      .prepare(
+        `SELECT pr.*, p.name as project_name FROM purchase_requests pr INNER JOIN projects p ON p.id = pr.project_id ORDER BY pr.created_at DESC`,
+      )
+      .all();
+    res.json({ purchases });
+  });
+
+  app.post('/api/purchases', requireAuth, (req, res) => {
+    if (!enforceAccess(req, res, { module: 'purchases', action: 'create' })) return;
+    const { project_id, title, supplier, amount_xaf } = req.body ?? {};
+    if (!project_id || !title || !supplier || Number(amount_xaf) <= 0) {
+      res.status(400).json({ error: 'Chantier, libellé, fournisseur et montant XAF positif requis.' });
+      return;
+    }
+    const id = createId('pur');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO purchase_requests (id, project_id, title, supplier, amount_xaf, status, requested_by, requester_name, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    ).run(
+      id,
+      String(project_id),
+      String(title).trim(),
+      String(supplier).trim(),
+      Math.round(Number(amount_xaf)),
+      req.authUser!.id,
+      req.authUser!.full_name,
+      now,
+    );
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      action: 'CREATE_PURCHASE_REQUEST',
+      targetType: 'purchase_requests',
+      targetId: id,
+      targetLabel: `${title} (${amount_xaf} XAF)`,
+      outcome: 'ALLOWED',
+    });
+    res.status(201).json({ id });
+  });
+
+  app.post('/api/purchases/:id/decision', requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    if (!enforceAccess(req, res, { module: 'purchases', action: 'approve' })) return;
+    const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
+    db.prepare('UPDATE purchase_requests SET status = ?, approved_by = ? WHERE id = ?').run(
+      decision,
+      req.authUser!.full_name,
+      id,
+    );
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: `PURCHASE_${decision.toUpperCase()}`,
+      targetType: 'purchase_requests',
+      targetId: id,
+      targetLabel: id,
+      outcome: 'ALLOWED',
+    });
+    res.json({ success: true });
+  });
+
+  app.get('/api/finance', requireAuth, (req, res) => {
+    if (!enforceAccess(req, res, { module: 'finance', action: 'read' })) return;
+    const entries = db
+      .prepare(
+        `SELECT fe.*, p.name as project_name FROM financial_entries fe INNER JOIN projects p ON p.id = fe.project_id ORDER BY fe.created_at DESC`,
+      )
+      .all();
+    res.json({ entries });
+  });
+
+  app.post('/api/finance', requireAuth, (req, res) => {
+    if (!enforceAccess(req, res, { module: 'finance', action: 'create' })) return;
+    const { project_id, entry_type, reference, label, amount_xaf } = req.body ?? {};
+    if (!project_id || !['quote', 'expense', 'invoice'].includes(entry_type) || !reference || !label || Number(amount_xaf) <= 0) {
+      res.status(400).json({ error: 'Chantier, type, référence, libellé et montant XAF requis.' });
+      return;
+    }
+    const id = createId('fin');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO financial_entries (id, project_id, entry_type, reference, label, amount_xaf, status, created_by, creator_name, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    ).run(
+      id,
+      String(project_id),
+      entry_type,
+      String(reference).trim().toUpperCase(),
+      String(label).trim(),
+      Math.round(Number(amount_xaf)),
+      req.authUser!.id,
+      req.authUser!.full_name,
+      now,
+    );
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      action: 'CREATE_FINANCIAL_ENTRY',
+      targetType: 'financial_entries',
+      targetId: id,
+      targetLabel: `${reference} — ${amount_xaf} XAF`,
+      outcome: 'ALLOWED',
+    });
+    res.status(201).json({ id });
+  });
+
+  app.post('/api/finance/:id/decision', requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    if (!enforceAccess(req, res, { module: 'finance', action: 'approve' })) return;
+    const entry = db.prepare('SELECT * FROM financial_entries WHERE id = ?').get(id) as
+      | { id: string; project_id: string; entry_type: string; amount_xaf: number; status: string; reference: string }
+      | undefined;
+    if (!entry) {
+      res.status(404).json({ error: 'Écriture financière introuvable.' });
+      return;
+    }
+    const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
+    db.prepare('UPDATE financial_entries SET status = ?, approved_by = ? WHERE id = ?').run(
+      decision,
+      req.authUser!.full_name,
+      id,
+    );
+    if (decision === 'approved' && entry.status === 'pending' && entry.entry_type === 'expense') {
+      db.prepare('UPDATE projects SET spent_xaf = spent_xaf + ? WHERE id = ?').run(
+        entry.amount_xaf,
+        entry.project_id,
+      );
+    }
+    writeAuditLog(db, {
+      actor: req.authUser!,
+      previewInfo: req.previewInfo ?? null,
+      action: `FINANCE_${decision.toUpperCase()}`,
+      targetType: 'financial_entries',
+      targetId: id,
+      targetLabel: `${entry.reference} (${entry.amount_xaf} XAF)`,
+      previousState: { status: entry.status },
+      newState: { status: decision },
+      outcome: 'ALLOWED',
+    });
+    res.json({ success: true });
+  });
+
+  app.get('/api/maintenance', requireAuth, (req, res) => {
+    const evalUser = req.effectiveUser ?? req.authUser!;
+    const evalRes = evaluateAccess(evalUser, { module: 'maintenance', action: 'read' });
+    if (!evalRes.allowed) {
+      res.status(403).json({ error: evalRes.reason });
+      return;
+    }
+
+    let tasks: Array<Record<string, unknown>> = [];
+    if (evalRes.matchedScope === 'all') {
+      tasks = db
+        .prepare(
+          `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id ORDER BY mt.scheduled_date ASC`,
+        )
+        .all() as unknown as Array<Record<string, unknown>>;
+    } else {
+      const assigned = evalUser.assigned_project_ids;
+      if (assigned.length > 0) {
+        const ph = assigned.map(() => '?').join(',');
+        tasks = db
+          .prepare(
+            `SELECT mt.*, p.name as project_name FROM maintenance_tasks mt INNER JOIN projects p ON p.id = mt.project_id WHERE mt.project_id IN (${ph}) ORDER BY mt.scheduled_date ASC`,
+          )
+          .all(...assigned) as unknown as Array<Record<string, unknown>>;
+      }
+    }
+    res.json({ tasks });
+  });
+
+  app.post('/api/maintenance', requireAuth, (req, res) => {
+    const { project_id, equipment, task_type, priority, scheduled_date, notes } = req.body ?? {};
+    const projectId = String(project_id || '');
+    if (!projectId || !equipment) {
+      res.status(400).json({ error: 'Chantier et équipement requis.' });
+      return;
+    }
+    if (!enforceAccess(req, res, { module: 'maintenance', action: 'create', projectId })) return;
+
+    const id = createId('mnt');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO maintenance_tasks (id, project_id, equipment, task_type, priority, status, assigned_to_name, scheduled_date, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+    ).run(
+      id,
+      projectId,
+      String(equipment).trim(),
+      String(task_type || 'preventive'),
+      String(priority || 'medium'),
+      req.authUser!.full_name,
+      String(scheduled_date || now.slice(0, 10)),
+      String(notes || '').trim(),
+      now,
+    );
+    res.status(201).json({ id });
+  });
+
+  app.patch('/api/maintenance/:id', requireAuth, (req, res) => {
+    const taskId = String(req.params.id);
+    const task = db.prepare('SELECT id, project_id FROM maintenance_tasks WHERE id = ?').get(taskId) as
+      | { id: string; project_id: string }
+      | undefined;
+    if (!task) {
+      res.status(404).json({ error: 'Intervention introuvable.' });
+      return;
+    }
+    if (!enforceAccess(req, res, { module: 'maintenance', action: 'update', projectId: task.project_id })) return;
+    const status = ['open', 'in_progress', 'completed'].includes(req.body?.status) ? req.body.status : 'in_progress';
+    db.prepare('UPDATE maintenance_tasks SET status = ? WHERE id = ?').run(status, taskId);
+    res.json({ success: true });
+  });
+
+  return app;
+}
