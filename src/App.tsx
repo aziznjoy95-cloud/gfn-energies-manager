@@ -699,8 +699,17 @@ export default function App() {
         <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-800">
           <SunMedium className="h-5 w-5 text-amber-400 shrink-0" />
           <span className="font-display text-sm font-bold text-white tracking-tight whitespace-nowrap">
-            GFN ENERGIES
+            GFN ENERGIES SOFTWARE
           </span>
+        </div>
+
+        {/* Logo GFN ENERGIES bord à bord */}
+        <div className="w-full h-29 border-b border-slate-800/80 overflow-hidden">
+          <img
+            src="/logo-gfn.jpeg"
+            alt="Logo GFN ENERGIES SARL"
+            className="w-full h-full object-cover block"
+          />
         </div>
 
         <nav aria-label="Navigation principale" className="flex-1 overflow-y-auto px-3 py-5 space-y-6">
